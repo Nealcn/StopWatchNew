@@ -101,6 +101,11 @@ class FloatingBallWindow(QWidget):
         self._recover.setSingleShot(True)
         self._recover.timeout.connect(self._recover_reset)
 
+        # 置顶看护：全屏/游戏/其他置顶窗口会偶尔把球挤到下层，周期性检查恢复
+        self._topmost_guard = QTimer(self)
+        self._topmost_guard.timeout.connect(self._force_topmost)
+        self._topmost_guard.start(2000)
+
         # LLM callbacks (set externally by app.py)
         self._polish_cb = None
         self._translate_cb = None
@@ -354,15 +359,21 @@ class FloatingBallWindow(QWidget):
 
     # ========== show event: 强制置顶 ==========
 
-    def showEvent(self, event):
-        super().showEvent(event)
-        # 通过 Windows API 强制 HWND_TOPMOST，确保不被其他窗口遮挡
+    def _force_topmost(self):
+        """WinAPI 强制 HWND_TOPMOST；已置顶则跳过，SWP_NOACTIVATE 不抢焦点"""
         try:
             hwnd = int(self.winId())
-            ctypes.windll.user32.SetWindowPos(
-                hwnd, -1, 0, 0, 0, 0, 0x0002 | 0x0001)  # HWND_TOPMOST, SWP_NOMOVE | SWP_NOSIZE
+            ex = ctypes.windll.user32.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE
+            if not (ex & 0x00000008):  # WS_EX_TOPMOST 丢失才补
+                ctypes.windll.user32.SetWindowPos(
+                    hwnd, -1, 0, 0, 0, 0,
+                    0x0002 | 0x0001 | 0x0010)  # HWND_TOPMOST | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
         except Exception:
             pass
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._force_topmost()
 
     # ========== events (drag on main ball only) ==========
 
