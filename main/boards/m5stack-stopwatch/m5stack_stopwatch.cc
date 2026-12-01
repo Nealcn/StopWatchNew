@@ -102,6 +102,26 @@ private:
     uint8_t      vib_strength_ = 0;
     TickType_t   vib_end_tick_ = 0;
 
+    // DeviceState → HUD 状态（HUD 状态指示，不依赖文字）
+    static stopwatch_hud::HudState ToHudState(DeviceState s) {
+        switch (s) {
+            case kDeviceStateListening:
+                return stopwatch_hud::HudState::Listening;
+            case kDeviceStateSpeaking:
+                return stopwatch_hud::HudState::Speaking;
+            case kDeviceStateConnecting:
+            case kDeviceStateStarting:
+            case kDeviceStateWifiConfiguring:
+            case kDeviceStateUpgrading:
+            case kDeviceStateActivating:
+                return stopwatch_hud::HudState::Connecting;
+            case kDeviceStateFatalError:
+                return stopwatch_hud::HudState::Error;
+            default:
+                return stopwatch_hud::HudState::Idle;
+        }
+    }
+
     // LVGL 触摸输入读取回调
     static void TouchReadCb(lv_indev_t* indev, lv_indev_data_t* data) {
         auto* self = static_cast<M5StackStopwatchBoard*>(lv_indev_get_driver_data(indev));
@@ -472,7 +492,8 @@ private:
                 EnterWifiConfigMode();
                 return;
             }
-            app.ToggleChatState();
+            // 我要说了：以自动结束（VAD）模式开始聆听；播报中会先打断
+            app.StartListeningAuto();
         });
 
         // Button2: 表盘模式切换主题；否则 volume 0 -> 10 -> ... -> 100 -> 0
@@ -495,13 +516,12 @@ private:
             if (setup_.IsActive()) {
                 return; // 设置模式按键 2 无操作（菜单用触摸）
             }
-            auto* codec = GetAudioCodec();
-            int volume = codec->output_volume() + 10;
-            if (volume > 100) {
-                volume = 0;
+            // 我说完了：仅在聆听中发送 listen stop 并回到待机；
+            // 音量改由设置菜单的 Volume 项调节
+            auto& app = Application::GetInstance();
+            if (app.GetDeviceState() == kDeviceStateListening) {
+                app.StopListening();
             }
-            codec->SetOutputVolume(volume);
-            GetDisplay()->ShowNotification(std::string(Lang::Strings::VOLUME) + ":" + std::to_string(volume) + "%");
         });
     }
 
@@ -525,7 +545,25 @@ public:
                 if (to == kDeviceStateListening && from == kDeviceStateConnecting) {
                     DismissCard();
                 }
+                // HUD 状态指示：映射到点阵/内圈动效
+                if (display_ != nullptr) {
+                    auto hud_state = ToHudState(to);
+                    display_->SetHudState(hud_state);
+                    ESP_LOGI(TAG, "HUD state %s -> %s (%d)",
+                             DeviceStateMachine::GetStateName(from),
+                             DeviceStateMachine::GetStateName(to),
+                             (int)hud_state);
+                }
+                // 触觉提示（仅 HUD 模式）：进入聆听短震；致命错误长震
+                if (display_ != nullptr && display_->HudMode()) {
+                    if (to == kDeviceStateListening) {
+                        Vibrate(30, 50);
+                    } else if (to == kDeviceStateFatalError) {
+                        Vibrate(150, 80);
+                    }
+                }
             });
+        display_->SetHudState(ToHudState(Application::GetInstance().GetDeviceState()));
     }
 
     // 触觉反馈：只写状态 + 通知任务，不在调用方上下文里做 I2C
@@ -589,6 +627,25 @@ public:
         ApplyRotationHardware(on, true);
 
         ESP_LOGI(TAG, "screen rotation 180 = %d", on);
+    }
+
+    // 呈现方式（表情脸 / 环形 HUD）
+    bool IsHudMode() override {
+        return display_ != nullptr && display_->HudMode();
+    }
+
+    bool SetHudMode(bool on) override {
+        if (display_ == nullptr) {
+            return false;
+        }
+        bool ok = display_->SetHudMode(on);
+        if (ok) {
+            // 只在切换实际生效时持久化，保证 NVS 与实际呈现一致
+            Settings display_settings("display", true);
+            display_settings.SetString("face_mode", on ? "hud" : "face");
+        }
+        ESP_LOGI(TAG, "hud mode %d -> %d", on ? 1 : 0, ok ? 1 : 0);
+        return ok;
     }
 
     bool GetBatteryLevel(int& level, bool& charging, bool& discharging) override {

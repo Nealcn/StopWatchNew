@@ -18,6 +18,8 @@
 #include "display/lcd_display.h"
 #include "application.h"
 #include "config.h"
+#include "hud_view.h"
+#include "settings.h"
 
 class RoundLcdDisplay : public SpiLcdDisplay {
 public:
@@ -109,6 +111,9 @@ public:
     bool Init(lv_obj_t* parent, int w, int h) {
         if (canvas_) return true;
         w_ = w; h_ = h;
+        // 表情绘制坐标按 320x240 硬编码；画布放大后用统一偏移保持视觉居中
+        ox_ = (w - 320) / 2;
+        oy_ = (h - 240) / 2;
         size_t bytes = (size_t)w * h * 2;
         buf_ = (uint8_t*)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
         if (!buf_) return false;
@@ -138,6 +143,39 @@ public:
         speaking_until_ms_ = lv_tick_get() + duration_ms;
     }
     void StopSpeaking() { speaking_until_ms_ = 0; }
+
+    // ---- 环形 HUD ----
+    // 复用本类已分配的那块画布与缓冲，不另开全屏画布。
+    lv_obj_t* Canvas() const { return canvas_; }
+    uint8_t* CanvasBuf() const { return buf_; }
+
+    // 切换到环形 HUD。返回 false 表示 HUD 初始化失败（静态层分配不成功），
+    // 此时保留表情脸，不崩溃也不重试。
+    bool EnableHud() {
+        if (!canvas_ || !buf_) return false;
+        if (!hud_.Ready()) {
+            if (!hud_.Init(canvas_, buf_, w_, h_)) return false;
+        }
+        // 表情脸可能已把整块画布覆盖，切回 HUD 时必须整帧恢复静态层
+        hud_.RefreshStatic();
+        hud_mode_ = true;
+        return true;
+    }
+
+    void DisableHud() { hud_mode_ = false; }
+    bool HudMode() const { return hud_mode_; }
+
+    // 设备状态（任意任务写入，HUD 渲染线程读取）
+    void SetHudState(stopwatch_hud::HudState s) { hud_.SetState(s); }
+
+    // 暂停/恢复整帧刷新（省电时用）。暂停期间 OnTick 直接返回、不重绘；
+    // HUD 会把暂停时长从动画时间轴里扣掉，恢复后从原相位继续。
+    void SetPaused(bool paused) {
+        if (paused == paused_) return;
+        paused_ = paused;
+        hud_.SetPaused(paused);
+    }
+    bool Paused() const { return paused_; }
 
 private:
     static void TimerCb(lv_timer_t* t) {
@@ -203,6 +241,7 @@ private:
     }
 
     void OnTick() {
+        if (paused_) return;  // 省电暂停：不重绘，画面保持最后一帧
         tick_count_++;
         uint32_t now = lv_tick_get();
 
@@ -250,6 +289,13 @@ private:
 
     void Draw() {
         if (!canvas_) return;
+
+        // HUD 模式：整帧交给环形 HUD 渲染器（它复用同一块画布）
+        if (hud_mode_ && hud_.Ready()) {
+            hud_.Tick();
+            return;
+        }
+
         const lv_color_t bg = lv_color_make(0x00, 0x00, 0x00);
         const lv_color_t fg = lv_color_make(0xFF, 0xFF, 0xFF);
 
@@ -273,7 +319,7 @@ private:
         d.bg_opa = LV_OPA_COVER;
         d.radius = 0;
         d.border_width = 0;
-        lv_area_t a = {x, y, x + w - 1, y + h - 1};
+        lv_area_t a = {x + ox_, y + oy_, x + ox_ + w - 1, y + oy_ + h - 1};
         lv_draw_rect(layer, &d, &a);
     }
 
@@ -285,16 +331,16 @@ private:
         d.bg_opa = LV_OPA_COVER;
         d.radius = LV_RADIUS_CIRCLE;
         d.border_width = 0;
-        lv_area_t a = {cx - r, cy - r, cx + r - 1, cy + r - 1};
+        lv_area_t a = {cx + ox_ - r, cy + oy_ - r, cx + ox_ + r - 1, cy + oy_ + r - 1};
         lv_draw_rect(layer, &d, &a);
     }
 
     void FillTriangle(lv_layer_t* layer, int x0, int y0, int x1, int y1, int x2, int y2, lv_color_t c) {
         lv_draw_triangle_dsc_t d;
         lv_draw_triangle_dsc_init(&d);
-        d.p[0].x = (float)x0; d.p[0].y = (float)y0;
-        d.p[1].x = (float)x1; d.p[1].y = (float)y1;
-        d.p[2].x = (float)x2; d.p[2].y = (float)y2;
+        d.p[0].x = (float)(x0 + ox_); d.p[0].y = (float)(y0 + oy_);
+        d.p[1].x = (float)(x1 + ox_); d.p[1].y = (float)(y1 + oy_);
+        d.p[2].x = (float)(x2 + ox_); d.p[2].y = (float)(y2 + oy_);
         d.color = c;
         d.opa = LV_OPA_COVER;
         lv_draw_triangle(layer, &d);
@@ -308,7 +354,7 @@ private:
         d.bg_opa = LV_OPA_COVER;
         d.radius = radius;
         d.border_width = 0;
-        lv_area_t a = {x, y, x + w - 1, y + h - 1};
+        lv_area_t a = {x + ox_, y + oy_, x + ox_ + w - 1, y + oy_ + h - 1};
         lv_draw_rect(layer, &d, &a);
     }
 
@@ -318,8 +364,8 @@ private:
         d.color = c;
         d.opa = LV_OPA_COVER;
         d.width = width;
-        d.center.x = cx;
-        d.center.y = cy;
+        d.center.x = cx + ox_;
+        d.center.y = cy + oy_;
         d.radius = r;
         d.start_angle = start_deg;
         d.end_angle = end_deg;
@@ -335,8 +381,8 @@ private:
         d.width = width;
         d.round_start = round ? 1 : 0;
         d.round_end = round ? 1 : 0;
-        d.p1.x = (float)x1; d.p1.y = (float)y1;
-        d.p2.x = (float)x2; d.p2.y = (float)y2;
+        d.p1.x = (float)(x1 + ox_); d.p1.y = (float)(y1 + oy_);
+        d.p2.x = (float)(x2 + ox_); d.p2.y = (float)(y2 + oy_);
         lv_draw_line(layer, &d);
     }
 
@@ -640,10 +686,15 @@ private:
     lv_obj_t* canvas_ = nullptr;
     uint8_t* buf_ = nullptr;
     lv_timer_t* timer_ = nullptr;
-    int w_ = 320, h_ = 240;
+    int w_ = 360, h_ = 360;
+    int ox_ = 20, oy_ = 60;   // 320x240 表情坐标到 360x360 画布的偏移
 
     Expression expression_ = Expression::Neutral;
     Overlay overlay_;
+
+    stopwatch_hud::HudView hud_;
+    bool hud_mode_ = false;
+    bool paused_ = false;  // 省电暂停：OnTick 不重绘
 
     uint32_t tick_count_ = 0;
     uint32_t next_blink_ms_ = 0;
@@ -739,9 +790,24 @@ public:
             lv_obj_set_style_bg_opa(content_, LV_OPA_TRANSP, 0);
         }
 
-        // 土豆脸画布：原版 320x240 尺寸（绘制坐标为硬编码，不可缩放），居中显示
+        // 土豆脸画布：360x360。表情绘制坐标按 320x240 硬编码，由图元助手统一
+        // 偏移保持居中；HUD 与表情脸复用同一块画布。
         if (!avatar_.IsReady()) {
-            avatar_.Init(lv_screen_active(), 320, 240);
+            avatar_.Init(lv_screen_active(), 360, 360);
+        }
+
+        // 开机恢复呈现方式：必须在画布就绪之后（与 StackChan TryInitAvatar 同序）
+        if (avatar_.IsReady()) {
+            Settings display_settings("display", false);
+            bool want_hud = display_settings.GetString("face_mode", "face") == "hud";
+            if (want_hud) {
+                if (avatar_.EnableHud()) {
+                    SetHudCleanModeLocked(true);
+                } else {
+                    ESP_LOGE("PotatoFace", "HUD init failed, fallback to face");
+                    ShowNotification("HUD init failed, using face");
+                }
+            }
         }
 
         // 触摸反馈：按下时脸红 + 开心表情（2 秒后自动恢复）
@@ -813,6 +879,38 @@ public:
         touch_timer_ = lv_timer_create(&PotatoFaceDisplay::TouchRestoreCb, 2000, this);
     }
 
+    // 切换呈现方式：false=表情脸，true=环形 HUD。
+    // 返回 false 表示 HUD 初始化失败（静态层分配不成功），此时保留表情脸。
+    // 只置标志与纯净化 UI，不做同步重绘；绘制仍由 50ms tick 完成。
+    bool SetHudMode(bool on) {
+        DisplayLockGuard lock(this);
+        if (!avatar_.IsReady()) return false;
+        if (on) {
+            if (!avatar_.EnableHud()) return false;
+            SetHudCleanModeLocked(true);
+            avatar_.SetPaused(power_save_);
+            return true;
+        }
+        avatar_.DisableHud();
+        SetHudCleanModeLocked(false);
+        avatar_.SetPaused(false);
+        return true;
+    }
+
+    // 当前实际渲染方式（HUD 初始化失败回退时为 false）
+    bool HudMode() const { return avatar_.HudMode(); }
+
+    // 设备状态转发（线程安全：HudView 内部使用 atomic）
+    void SetHudState(stopwatch_hud::HudState s) { avatar_.SetHudState(s); }
+
+    // 省电：冻结 HUD 帧刷新；恢复时由 HudView 补偿动画时间轴
+    void SetPowerSaveMode(bool on) override {
+        RoundLcdDisplay::SetPowerSaveMode(on);
+        DisplayLockGuard lock(this);
+        power_save_ = on;
+        avatar_.SetPaused(on && avatar_.HudMode());
+    }
+
 private:
     static void TouchFeedbackCb(lv_event_t* e) {
         auto* self = static_cast<PotatoFaceDisplay*>(lv_event_get_user_data(e));
@@ -832,6 +930,7 @@ private:
 
     shizhou_avatar::LvglAvatar avatar_;
     lv_timer_t* touch_timer_ = nullptr;
+    bool power_save_ = false;
 
     void SetEmotion(const char* emotion) override {
         RoundLcdDisplay::SetEmotion(emotion);

@@ -71,9 +71,11 @@ private:
                 "Device",
                 {
                     {"Brightness",
-                     [this]() { OpenWorker(std::make_unique<setup_workers::BrightnessWorker>()); }},
+                     [this]() { OpenWorker(std::make_unique<setup_workers::BrightnessWorker>()); },
+                     std::to_string(GetHAL().getBackLightBrightness()) + "%"},
                     {"Volume",
-                     [this]() { OpenWorker(std::make_unique<setup_workers::VolumeWorker>()); }},
+                     [this]() { OpenWorker(std::make_unique<setup_workers::VolumeWorker>()); },
+                     std::to_string(GetHAL().getSpeakerVolume()) + "%"},
                     {"WiFi Setup",
                      [this]() {
                          // 先退出设置界面（配网 Alert 显示在可见层），再进入配网 AP
@@ -97,32 +99,57 @@ private:
             {
                 "System",
                 {
-                    // 挂绳模式：整屏 180° 反转。标签显示当前状态，重新进设置时刷新。
-                    {std::string("Screen: ") +
-                         (Board::GetInstance().IsScreenRotated180() ? "Rotated 180" : "Normal"),
+                    // 挂绳模式：整屏 180° 反转。当前状态显示在行右侧，重新进设置时刷新。
+                    {"Screen",
                      []() {
                          bool target = !Board::GetInstance().IsScreenRotated180();
                          Board::GetInstance().SetScreenRotated180(target);
                          Board::GetInstance().GetDisplay()->ShowNotification(
                              target ? "Screen rotated 180" : "Screen normal");
+                     },
+                     Board::GetInstance().IsScreenRotated180() ? "Rotated 180" : "Normal",
+                     []() {
+                         return std::string(Board::GetInstance().IsScreenRotated180()
+                                                ? "Rotated 180" : "Normal");
+                     }},
+                    // 呈现方式：表情脸 / 环形 HUD（NVS display/face_mode 持久化）
+                    {"Display",
+                     []() {
+                         bool target = !Board::GetInstance().IsHudMode();
+                         bool ok = Board::GetInstance().SetHudMode(target);
+                         Board::GetInstance().GetDisplay()->ShowNotification(
+                             ok ? (target ? "HUD mode ON" : "Face mode ON")
+                                : "HUD init failed, kept Face");
+                     },
+                     Board::GetInstance().IsHudMode() ? "HUD" : "Face",
+                     []() {
+                         return std::string(Board::GetInstance().IsHudMode() ? "HUD" : "Face");
                      }},
                     // 常在线：开机自动建链 + 30s 看门狗（随时能被服务端推送触达）
-                    {std::string("Always online: ") +
-                         (Application::GetInstance().IsAlwaysOnline() ? "ON" : "OFF"),
+                    {"Always online",
                      []() {
                          bool target = !Application::GetInstance().IsAlwaysOnline();
                          Application::GetInstance().SetAlwaysOnline(target);
                          Board::GetInstance().GetDisplay()->ShowNotification(
                              target ? "Always online ON" : "Always online OFF");
+                     },
+                     Application::GetInstance().IsAlwaysOnline() ? "ON" : "OFF",
+                     []() {
+                         return std::string(Application::GetInstance().IsAlwaysOnline()
+                                                ? "ON" : "OFF");
                      }},
                     // 充电时不降亮度（挂绳/桌面摆放）
-                    {std::string("Awake on charge: ") +
-                         (Application::GetInstance().IsAwakeOnCharge() ? "ON" : "OFF"),
+                    {"Awake on charge",
                      []() {
                          bool target = !Application::GetInstance().IsAwakeOnCharge();
                          Application::GetInstance().SetAwakeOnCharge(target);
                          Board::GetInstance().GetDisplay()->ShowNotification(
                              target ? "Awake on charge ON" : "Awake on charge OFF");
+                     },
+                     Application::GetInstance().IsAwakeOnCharge() ? "ON" : "OFF",
+                     []() {
+                         return std::string(Application::GetInstance().IsAwakeOnCharge()
+                                                ? "ON" : "OFF");
                      }},
                     {"Clear AI Config",
                      [this]() {

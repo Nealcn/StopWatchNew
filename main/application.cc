@@ -807,7 +807,16 @@ void Application::ToggleChatState() {
 }
 
 void Application::StartListening() {
+    StartListening(kListeningModeManualStop);
+}
+
+void Application::StartListening(ListeningMode mode) {
+    requested_listening_mode_ = mode;
     xEventGroupSetBits(event_group_, MAIN_EVENT_START_LISTENING);
+}
+
+void Application::StartListeningAuto() {
+    StartListening(GetDefaultListeningMode());
 }
 
 void Application::StopListening() {
@@ -930,7 +939,10 @@ void Application::SetAwakeOnCharge(bool on) {
 
 void Application::HandleStartListeningEvent() {
     auto state = GetDeviceState();
-    
+    // 本次事件请求的聆听模式（无参 StartListening 默认手动结束；
+    // StartListeningAuto 使用 AutoStop/Realtime，由 VAD 自动结束）
+    const ListeningMode mode = requested_listening_mode_;
+
     // 用户开始说话/按按钮时，重置聆听超时
     listening_start_time_ = 0;
     
@@ -952,15 +964,15 @@ void Application::HandleStartListeningEvent() {
         if (!protocol_->IsAudioChannelOpened()) {
             SetDeviceState(kDeviceStateConnecting);
             // Schedule to let the state change be processed first (UI update)
-            Schedule([this]() {
-                ContinueOpenAudioChannel(kListeningModeManualStop);
+            Schedule([this, mode]() {
+                ContinueOpenAudioChannel(mode);
             });
             return;
         }
-        SetListeningMode(kListeningModeManualStop);
+        SetListeningMode(mode);
     } else if (state == kDeviceStateSpeaking) {
         AbortSpeaking(kAbortReasonNone);
-        SetListeningMode(kListeningModeManualStop);
+        SetListeningMode(mode);
     }
 }
 

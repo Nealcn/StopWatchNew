@@ -105,8 +105,22 @@ public:
     /**
      * Start listening (event-based, thread-safe)
      * Sends MAIN_EVENT_START_LISTENING to be handled in Run()
+     * 默认使用手动结束模式，保持既有语义。
      */
     void StartListening();
+
+    /**
+     * 以指定聆听模式开始聆听（event-based, thread-safe）。
+     * kListeningModeAutoStop：服务端静音自动结束，仍可手动 StopListening()；
+     * kListeningModeManualStop：仅手动结束；kListeningModeRealtime：AEC 实时模式。
+     */
+    void StartListening(ListeningMode mode);
+
+    /**
+     * 以默认自动结束模式开始聆听（AEC 关闭 = AutoStop，开启 = Realtime）。
+     * 供“我要说了”按键使用：不按结束键时由 VAD 自动结束。
+     */
+    void StartListeningAuto();
 
     /**
      * Stop listening (event-based, thread-safe)
@@ -156,6 +170,8 @@ private:
     esp_timer_handle_t clock_timer_handle_ = nullptr;
     DeviceStateMachine state_machine_;
     ListeningMode listening_mode_ = kListeningModeAutoStop;
+    // 下一次 MAIN_EVENT_START_LISTENING 使用的模式（按键回调写入，主任务读取）
+    ListeningMode requested_listening_mode_ = kListeningModeManualStop;
     AecMode aec_mode_ = kAecOff;
     std::string last_error_message_;
     AudioService audio_service_;

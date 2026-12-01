@@ -4,6 +4,7 @@
 #define _VOICE_INPUT_H_
 
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <functional>
 
@@ -17,6 +18,7 @@
 #include "board.h"
 #include "application.h"
 #include "ble_voice.h"
+#include "output_envelope.h"
 #include "display/display.h"
 #include "lvgl_theme.h"
 #include "codecs/es8311_audio_codec.h"
@@ -148,6 +150,7 @@ private:
     lv_obj_t* mic_dots_[12] = {};        // 环绕圆点（环形点波动画）
     int32_t wave_phase_ = 0;             // 点波动画相位
     lv_timer_t* wave_timer_ = nullptr;   // 点波动画定时器
+    lv_obj_t* preview_card_ = nullptr;
     lv_obj_t* preview_label_ = nullptr;
     lv_obj_t* hint_label_ = nullptr;
     lv_obj_t* confirm_btn_ = nullptr;
@@ -177,20 +180,22 @@ private:
         lv_obj_clear_flag(panel_, LV_OBJ_FLAG_SCROLLABLE);
 
         status_label_ = lv_label_create(panel_);
-        lv_obj_align(status_label_, LV_ALIGN_TOP_MID, 0, 16);
+        lv_obj_align(status_label_, LV_ALIGN_CENTER, 0, 120);
+        lv_obj_set_width(status_label_, 320);
+        lv_obj_set_style_text_align(status_label_, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_style_text_font(status_label_, GetTextFont(), 0);
         lv_obj_set_style_text_color(status_label_, lv_color_hex(0x9AA5B5), 0);
 
-        // 环形点波图形组（中心圆 + 12 个环绕圆点，录音时点沿径向波动）
+        // 环形点波图形组（中心麦克风 + 12 个环绕圆点，录音时随麦克风电平起伏）
         mic_group_ = lv_obj_create(panel_);
         lv_obj_remove_style_all(mic_group_);
-        lv_obj_set_size(mic_group_, 300, 300);
-        lv_obj_align(mic_group_, LV_ALIGN_CENTER, 0, -15);
+        lv_obj_set_size(mic_group_, 260, 260);
+        lv_obj_align(mic_group_, LV_ALIGN_CENTER, 0, -30);
         lv_obj_clear_flag(mic_group_, LV_OBJ_FLAG_SCROLLABLE);
 
         mic_core_ = lv_obj_create(mic_group_);
         lv_obj_remove_style_all(mic_core_);
-        lv_obj_set_size(mic_core_, 130, 130);
+        lv_obj_set_size(mic_core_, 140, 140);
         lv_obj_center(mic_core_);
         lv_obj_set_style_radius(mic_core_, LV_RADIUS_CIRCLE, 0);
         lv_obj_set_style_bg_opa(mic_core_, LV_OPA_COVER, 0);
@@ -202,32 +207,47 @@ private:
             lv_obj_set_style_radius(mic_dots_[i], LV_RADIUS_CIRCLE, 0);
             lv_obj_set_style_bg_opa(mic_dots_[i], LV_OPA_COVER, 0);
             lv_obj_set_style_bg_color(mic_dots_[i], lv_color_hex(0x9AA5B5), 0);
-            // 初始位置：均布在半径 105 的圆环上
+            // 初始位置：均布在半径 95 的圆环上（组中心 130,130）
             double rad = i * (2.0 * 3.14159265 / 12.0);
-            lv_obj_set_pos(mic_dots_[i], (int)(150 + 105 * cos(rad) - 7), (int)(150 + 105 * sin(rad) - 7));
+            lv_obj_set_pos(mic_dots_[i], (int)(130 + 95 * cos(rad) - 7), (int)(130 + 95 * sin(rad) - 7));
         }
         // 点波动画：50ms 一帧
         wave_timer_ = lv_timer_create(&VoiceInputApp::WaveTimerCb, 50, this);
 
-        // 识别结果预览（仅 Preview 态显示）
-        preview_label_ = lv_label_create(panel_);
-        lv_obj_align(preview_label_, LV_ALIGN_CENTER, 0, -5);
+        // 识别结果卡片（仅 Preview 态显示）
+        preview_card_ = lv_obj_create(panel_);
+        lv_obj_set_size(preview_card_, 340, 150);
+        lv_obj_align(preview_card_, LV_ALIGN_CENTER, 0, -30);
+        lv_obj_set_style_radius(preview_card_, 24, 0);
+        lv_obj_set_style_bg_color(preview_card_, lv_color_hex(0x1C1C1E), 0);
+        lv_obj_set_style_bg_opa(preview_card_, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(preview_card_, 1, 0);
+        lv_obj_set_style_border_color(preview_card_, lv_color_hex(0x2A2A2A), 0);
+        lv_obj_set_style_pad_all(preview_card_, 12, 0);
+        lv_obj_clear_flag(preview_card_, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(preview_card_, LV_OBJ_FLAG_HIDDEN);
+
+        preview_label_ = lv_label_create(preview_card_);
+        lv_obj_set_width(preview_label_, 300);
+        lv_obj_align(preview_label_, LV_ALIGN_CENTER, 0, 0);
         lv_obj_set_style_text_font(preview_label_, GetTextFont(), 0);
         lv_obj_set_style_text_color(preview_label_, lv_color_hex(0xFFFFFF), 0);
-        lv_obj_set_width(preview_label_, 400);
         lv_obj_set_style_text_align(preview_label_, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_add_flag(preview_label_, LV_OBJ_FLAG_HIDDEN);
+        lv_label_set_long_mode(preview_label_, LV_LABEL_LONG_MODE_WRAP);
 
         // 提示文字
         hint_label_ = lv_label_create(panel_);
-        lv_obj_align(hint_label_, LV_ALIGN_BOTTOM_MID, 0, -76);
+        lv_obj_align(hint_label_, LV_ALIGN_CENTER, 0, 158);
+        lv_obj_set_width(hint_label_, 300);
+        lv_obj_set_style_text_align(hint_label_, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_style_text_font(hint_label_, GetTextFont(), 0);
         lv_obj_set_style_text_color(hint_label_, lv_color_hex(0x6B7686), 0);
 
-        // 确认/取消按钮
+        // 确认/取消按钮（胶囊）
         confirm_btn_ = lv_btn_create(panel_);
-        lv_obj_set_size(confirm_btn_, 130, 52);
-        lv_obj_align(confirm_btn_, LV_ALIGN_BOTTOM_MID, -110, -80);
+        lv_obj_set_size(confirm_btn_, 140, 56);
+        lv_obj_align(confirm_btn_, LV_ALIGN_CENTER, -85, 130);
+        lv_obj_set_style_radius(confirm_btn_, 28, 0);
         lv_obj_set_style_bg_color(confirm_btn_, lv_color_hex(0x2E6BE6), 0);
         lv_obj_add_flag(confirm_btn_, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_event_cb(confirm_btn_, [](lv_event_t* e) {
@@ -239,8 +259,9 @@ private:
         lv_obj_center(confirm_label);
 
         cancel_btn_ = lv_btn_create(panel_);
-        lv_obj_set_size(cancel_btn_, 130, 52);
-        lv_obj_align(cancel_btn_, LV_ALIGN_BOTTOM_MID, 110, -80);
+        lv_obj_set_size(cancel_btn_, 140, 56);
+        lv_obj_align(cancel_btn_, LV_ALIGN_CENTER, 85, 130);
+        lv_obj_set_style_radius(cancel_btn_, 28, 0);
         lv_obj_set_style_bg_color(cancel_btn_, lv_color_hex(0x444444), 0);
         lv_obj_add_flag(cancel_btn_, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_event_cb(cancel_btn_, [](lv_event_t* e) {
@@ -266,7 +287,7 @@ private:
             mic_group_ = nullptr;
             mic_core_ = nullptr;
             for (auto& d : mic_dots_) d = nullptr;
-            preview_label_ = hint_label_ = confirm_btn_ = cancel_btn_ = nullptr;
+            preview_card_ = preview_label_ = hint_label_ = confirm_btn_ = cancel_btn_ = nullptr;
         }
     }
 
@@ -293,23 +314,23 @@ private:
             case State::Rec:
                 status = "Recording...";
                 hint = "Release to finish";
-                color = 0xFF7A8A;
+                color = 0xFF6E96;
                 break;
             case State::Asr:
                 status = "Recognizing...";
                 hint = "";
-                color = 0xFFC46A;
+                color = 0xFFDC78;
                 break;
             case State::Preview:
                 status = "Result (not pasted)";
                 hint = "Confirm to paste, or Cancel";
-                color = 0x7AC4FF;
+                color = 0x78DCFF;
                 show_preview = true;
                 break;
             case State::Pasting:
                 status = "Pasted";
                 hint = "";
-                color = 0x7AC4FF;
+                color = 0x78DCFF;
                 break;
         }
         lv_label_set_text(status_label_, status);
@@ -320,13 +341,18 @@ private:
         }
         if (show_preview) {
             lv_obj_add_flag(mic_group_, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_clear_flag(preview_label_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(hint_label_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_clear_flag(preview_card_, LV_OBJ_FLAG_HIDDEN);
             lv_obj_clear_flag(confirm_btn_, LV_OBJ_FLAG_HIDDEN);
             lv_obj_clear_flag(cancel_btn_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_style_border_color(preview_card_, lv_color_hex(color), 0);
             lv_label_set_text(preview_label_, preview_text_.c_str());
         } else {
             if (mic_group_) lv_obj_clear_flag(mic_group_, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_flag(preview_label_, LV_OBJ_FLAG_HIDDEN);
+            if (status_label_) lv_obj_clear_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
+            if (hint_label_) lv_obj_clear_flag(hint_label_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(preview_card_, LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(confirm_btn_, LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(cancel_btn_, LV_OBJ_FLAG_HIDDEN);
         }
@@ -340,19 +366,30 @@ private:
 
     void UpdateWave() {
         if (!active_.load() || !mic_group_ || !panel_) return;
-        double amplitude = 4.0;
-        switch (state_) {
-            case State::Rec: amplitude = 18.0; break;
-            case State::Asr: amplitude = 11.0; break;
-            case State::Pasting: amplitude = 7.0; break;
-            default: amplitude = 4.0; break;
-        }
         wave_phase_++;
+        // 录音状态下由真实麦克风包络驱动，其它状态保持低振幅呼吸
+        const float env = stopwatch::InputEnvelope().load(std::memory_order_relaxed);
         for (int i = 0; i < 12; i++) {
             double rad = i * (2.0 * 3.14159265 / 12.0);
-            double w = sin(wave_phase_ * 0.35 + i * 0.9) * amplitude;
-            int r = (int)(105 + w);
-            lv_obj_set_pos(mic_dots_[i], (int)(150 + r * cos(rad) - 7), (int)(150 + r * sin(rad) - 7));
+            double w;
+            switch (state_) {
+                case State::Rec: {
+                    const double level = env > 0.08f ? env : 0.0f;
+                    w = level * 26.0 + sin(wave_phase_ * 0.6 + i * 0.8) * 2.0;
+                    break;
+                }
+                case State::Asr:
+                    w = 7.0 * sin(wave_phase_ * 0.5 + i * 0.9);
+                    break;
+                case State::Pasting:
+                    w = 4.0 * sin(wave_phase_ * 0.4 + i * 0.9);
+                    break;
+                default:
+                    w = 3.0 * sin(wave_phase_ * 0.3 + i * 0.9);
+                    break;
+            }
+            int r = (int)(95 + w);
+            lv_obj_set_pos(mic_dots_[i], (int)(130 + r * cos(rad) - 7), (int)(130 + r * sin(rad) - 7));
         }
     }
 
@@ -461,6 +498,18 @@ private:
             if (!codec->InputData(read_buf)) {
                 ESP_LOGW(TAG, "InputData failed");
                 continue;
+            }
+            // 麦克风输入包络：驱动语音输入页的电平环。只做算术 + atomic，
+            // 不调用界面接口；160 样本的乘加相对编码可忽略。
+            {
+                int64_t acc = 0;
+                for (int16_t v : read_buf) acc += (int32_t)v * v;
+                float rms = read_buf.empty()
+                                ? 0.0f
+                                : sqrtf((float)acc / (float)read_buf.size()) / 32768.0f;
+                float env = sqrtf(rms) * 1.8f;
+                if (env > 1.0f) env = 1.0f;
+                stopwatch::InputEnvelope().store(env, std::memory_order_relaxed);
             }
             memcpy(&chunk[chunk_fill], read_buf.data(), kReadSamples * sizeof(int16_t));
             chunk_fill += kReadSamples;

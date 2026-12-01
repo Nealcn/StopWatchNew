@@ -17,6 +17,8 @@ public:
     struct MenuItem {
         std::string label;
         std::function<void()> onClick;
+        std::string value;                          // 右侧初始值；为空时显示 ">"
+        std::function<std::string()> valueProvider; // 点击后刷新右侧显示（可选）
     };
 
     struct MenuSection {
@@ -30,8 +32,10 @@ public:
 
 private:
     std::vector<MenuSection> _sections;
-    std::unique_ptr<uitk::lvgl_cpp::Container> _pannel;
+    std::unique_ptr<uitk::lvgl_cpp::Container> _backdrop;  // 全屏黑色背景
+    std::unique_ptr<uitk::lvgl_cpp::Container> _pannel;    // 滚动视口
     std::vector<std::unique_ptr<uitk::lvgl_cpp::Label>> _labels;
+    std::vector<std::unique_ptr<uitk::lvgl_cpp::Label>> _value_labels;
     std::vector<std::unique_ptr<uitk::lvgl_cpp::Button>> _buttons;
     int _pending_section_index = -1;
     int _pending_item_index    = -1;

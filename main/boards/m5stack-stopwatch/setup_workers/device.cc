@@ -41,14 +41,14 @@ public:
         _panel->removeFlag(LV_OBJ_FLAG_SCROLLABLE);
 
         _value_label = std::make_unique<Label>(_panel->get());
-        _value_label->align(LV_ALIGN_TOP_MID, 0, 54);
-        _value_label->setTextFont(&CommissionerMedium108);
+        _value_label->align(LV_ALIGN_TOP_MID, 0, 64);
+        _value_label->setTextFont(&CommissionerMedium64);
         _value_label->setTextColor(lv_color_hex(0xFFFFFF));
         updateValueLabel(_current_value);
 
         _slider = std::make_unique<Slider>(_panel->get());
-        _slider->align(LV_ALIGN_CENTER, 0, -8);
-        _slider->setSize(374, 24);
+        _slider->align(LV_ALIGN_CENTER, 0, -10);
+        _slider->setSize(300, 20);
         _slider->setRange(_min_value, _max_value, false);
         _slider->setValue(_current_value);
         _slider->setBgColor(lv_color_hex(0x343434), LV_PART_MAIN);
@@ -80,9 +80,9 @@ public:
         });
 
         _ok_button = std::make_unique<Button>(_panel->get());
-        _ok_button->align(LV_ALIGN_CENTER, 0, 175);
-        _ok_button->setSize(374, 130);
-        _ok_button->setRadius(77);
+        _ok_button->align(LV_ALIGN_CENTER, 0, 145);
+        _ok_button->setSize(240, 72);
+        _ok_button->setRadius(36);
         _ok_button->setBorderWidth(0);
         _ok_button->setShadowWidth(0);
         _ok_button->setBgColor(lv_color_hex(0x4AD78C));
@@ -150,15 +150,15 @@ public:
         _panel->setBgOpa(LV_OPA_COVER);
         _panel->removeFlag(LV_OBJ_FLAG_SCROLLABLE);
 
-        createSwitchRow(88, "Button SFX", _current_config.sfxEnabled,
+        createSwitchRow(96, "Button SFX", _current_config.sfxEnabled,
                         [this](bool enabled) { _current_config.sfxEnabled = enabled; });
-        createSwitchRow(195, "Button Haptic", _current_config.vibrateEnabled,
+        createSwitchRow(174, "Button Haptic", _current_config.vibrateEnabled,
                         [this](bool enabled) { _current_config.vibrateEnabled = enabled; });
 
         _ok_button = std::make_unique<Button>(_panel->get());
-        _ok_button->align(LV_ALIGN_CENTER, 0, 175);
-        _ok_button->setSize(374, 130);
-        _ok_button->setRadius(77);
+        _ok_button->align(LV_ALIGN_CENTER, 0, 145);
+        _ok_button->setSize(240, 72);
+        _ok_button->setRadius(36);
         _ok_button->setBorderWidth(0);
         _ok_button->setShadowWidth(0);
         _ok_button->setBgColor(lv_color_hex(0x4AD78C));
@@ -185,24 +185,24 @@ private:
     void createSwitchRow(int y, const char* title, bool initialValue, const std::function<void(bool)>& onChanged)
     {
         auto row = std::make_unique<Container>(_panel->get());
-        row->setSize(374, 119);
+        row->setSize(320, 62);
         row->align(LV_ALIGN_TOP_MID, 0, y);
-        row->setBgColor(lv_color_hex(0x4C4C4C));
+        row->setBgColor(lv_color_hex(0x1C1C1E));
         row->setBorderWidth(0);
         row->setShadowWidth(0);
-        row->setRadius(60);
+        row->setRadius(31);
         row->setPaddingAll(0);
-        row->setBgOpa(LV_OPA_TRANSP);
+        row->setBgOpa(LV_OPA_COVER);
 
         auto label = std::make_unique<Label>(row->get());
         label->setText(title);
         label->setTextFont(GetTextFont());
         label->setTextColor(lv_color_hex(0xFFFFFF));
-        label->align(LV_ALIGN_LEFT_MID, 36, 0);
+        label->align(LV_ALIGN_LEFT_MID, 20, 0);
 
         auto switch_widget = std::make_unique<Switch>(row->get());
-        switch_widget->setSize(80, 44);
-        switch_widget->align(LV_ALIGN_RIGHT_MID, -36, 0);
+        switch_widget->setSize(64, 36);
+        switch_widget->align(LV_ALIGN_RIGHT_MID, -20, 0);
         switch_widget->setValue(initialValue);
         switch_widget->setBgColor(lv_color_hex(0x3A3A3A), LV_PART_MAIN);
         switch_widget->setBgOpa(LV_OPA_COVER, LV_PART_MAIN);

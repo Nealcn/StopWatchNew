@@ -96,6 +96,10 @@ public:
     // 屏幕方向（挂绳模式）：180° 反转整屏
     virtual bool IsScreenRotated180() { return false; }
     virtual void SetScreenRotated180(bool on) { (void)on; }
+
+    // 呈现方式：表情脸 / 环形 HUD。默认无 HUD 的板子返回 false。
+    virtual bool IsHudMode() { return false; }
+    virtual bool SetHudMode(bool on) { (void)on; return false; }
 };
 
 #define DECLARE_BOARD(BOARD_CLASS_NAME) \

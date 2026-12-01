@@ -37,10 +37,14 @@ protected:
     std::unique_ptr<LvglImage> preview_image_cached_ = nullptr;
     bool hide_subtitle_ = false;  // Control whether to hide chat messages/subtitles
     lv_coord_t chat_bar_bottom_off_ = 0;  // 圆屏字幕上移量，见 SetChatBarBottomOffset
+    bool hud_clean_mode_ = false;       // HUD 纯净模式：隐藏状态文字与聊天字幕（保留顶栏图标）
+    bool saved_hide_subtitle_ = false;  // 进入纯净模式前的字幕设置，退出时恢复
 
     void InitializeLcdThemes();
     virtual bool Lock(int timeout_ms = 0) override;
     virtual void Unlock() override;
+    // HUD 纯净模式的实际实现；调用方必须已持有显示锁
+    void SetHudCleanModeLocked(bool on);
 
 protected:
     // Add protected constructor
@@ -58,6 +62,9 @@ public:
     
     // Set whether to hide chat messages/subtitles
     void SetHideSubtitle(bool hide);
+
+    // HUD 纯净模式：隐藏状态栏与字幕条（HUD 独占画面）
+    void SetHudCleanMode(bool on);
 
     // 圆屏：字幕条距底部的偏移（负值 = 上移）。板级 SetupUI 里设一次，
     // 之后每次 SetChatMessage 重新贴底时都会带上它，不会被重置回屏幕最底部。

@@ -1,6 +1,9 @@
 #include "audio_service.h"
 #include <esp_log.h>
+#include <cmath>
 #include <cstring>
+
+#include "output_envelope.h"
 
 #define RATE_CVT_CFG(_src_rate, _dest_rate, _channel)        \
     (esp_ae_rate_cvt_cfg_t)                                  \
@@ -276,6 +279,18 @@ void AudioService::AudioInputTask() {
             int samples = 160; // 10ms
             std::vector<int16_t> data;
             if (ReadAudioData(data, 16000, samples)) {
+                // 麦克风输入包络：给 HUD 聆听状态用。只做算术 + atomic，
+                // 不调用任何界面接口（音频任务不能碰 LVGL）。
+                if (bits & AS_EVENT_AUDIO_PROCESSOR_RUNNING) {
+                    int64_t acc = 0;
+                    for (int16_t v : data) acc += (int32_t)v * v;
+                    float rms = data.empty()
+                                    ? 0.0f
+                                    : sqrtf((float)acc / (float)data.size()) / 32768.0f;
+                    float env = sqrtf(rms) * 1.8f;
+                    if (env > 1.0f) env = 1.0f;
+                    stopwatch::InputEnvelope().store(env, std::memory_order_relaxed);
+                }
                 if (bits & AS_EVENT_WAKE_WORD_RUNNING) {
                     wake_word_->Feed(data);
                 }
@@ -310,6 +325,24 @@ void AudioService::AudioOutputTask() {
             esp_timer_stop(audio_power_timer_);
             esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
             codec_->EnableOutput(true);
+        }
+
+        // 语音包络：给 HUD 渲染层用。这里只算一个 RMS 并写入原子变量，
+        // 不调用任何界面接口、不接触画布（LVGL 非线程安全）。
+        // 960 样本量级的乘加，相对音频编解码可忽略。
+        {
+            int64_t acc = 0;
+            for (int16_t v : task->pcm) acc += (int32_t)v * v;
+            float rms = task->pcm.empty()
+                            ? 0.0f
+                            : sqrtf((float)acc / (float)task->pcm.size()) / 32768.0f;
+            // 感知映射：语音的短时 RMS 通常只有满量程的 0.02~0.20，
+            // 直接线性映射会让包络长期贴地（实测峰值仅 0.17），
+            // 视觉上表现为"弧几乎不动"。开方压缩把小信号抬起来，再乘增益。
+            float env = sqrtf(rms);
+            env *= 1.8f;
+            if (env > 1.0f) env = 1.0f;
+            stopwatch::OutputEnvelope().store(env, std::memory_order_relaxed);
         }
 
         codec_->OutputData(task->pcm);
