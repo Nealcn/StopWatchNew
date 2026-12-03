@@ -50,7 +50,11 @@ CONFIG_UART_ISR_IN_IRAM=y
 CONFIG_USE_CUSTOM_WAKE_WORD=y
 CONFIG_CUSTOM_WAKE_WORD="tu dou tu dou"
 CONFIG_CUSTOM_WAKE_WORD_DISPLAY="土豆土豆"
-CONFIG_CUSTOM_WAKE_WORD_THRESHOLD=20
+# 唤醒词阈值：百分比，越小越灵敏（0.20 太宽，环境里提到"土豆"就容易被喊醒）
+# 40 = 0.40。误唤醒仍多就继续往上调 50/60；觉得叫不醒了再降回 30。
+# ⚠️ 这项只在 sdkconfig 不存在时生效：已构建过的目录要先删 sdkconfig / sdkconfig.old，
+#    或在 idf.py menuconfig → StopWatch Configuration → Custom Wake Word Threshold 里核对。
+CONFIG_CUSTOM_WAKE_WORD_THRESHOLD=40
 CONFIG_SR_MN_CN_MULTINET6_QUANT=y
 
 # Fix ESP_SSL error

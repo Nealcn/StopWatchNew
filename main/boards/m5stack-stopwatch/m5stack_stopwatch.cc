@@ -91,6 +91,9 @@ private:
     WatchFaceApp watch_face_;
     SetupApp setup_;
     Cst820 touch_;
+    // 触摸消抖：连续命中 N 帧才认按下（LVGL indev 约 33ms 拉一次，2 帧 ≈ 66ms，真点击无感）
+    static constexpr uint8_t kTouchConfirmFrames = 2;
+    uint8_t touch_streak_ = 0;   // 连续命中帧数，松手即清零
     // 组合键（A+B）检测状态
     int64_t btn1_down_us_ = 0;
     int64_t btn2_down_us_ = 0;
@@ -126,6 +129,15 @@ private:
     static void TouchReadCb(lv_indev_t* indev, lv_indev_data_t* data) {
         auto* self = static_cast<M5StackStopwatchBoard*>(lv_indev_get_driver_data(indev));
         if (self->touch_.read() && self->touch_.getFingerNum() > 0) {
+            // 单帧命中只计数、不上报：CST820 没有阈值配置，衣服/手腕擦一下也会吐 finger>0，
+            // 直接上报就等于一次真实点击（会误点进启动器/误切功能）。连续 N 帧才认。
+            if (self->touch_streak_ < 255) {
+                self->touch_streak_++;
+            }
+            if (self->touch_streak_ < kTouchConfirmFrames) {
+                data->state = LV_INDEV_STATE_REL;
+                return;
+            }
             data->state = LV_INDEV_STATE_PR;
             int x = self->touch_.getX();
             int y = self->touch_.getY();
@@ -148,6 +160,7 @@ private:
                 });
             }
         } else {
+            self->touch_streak_ = 0;
             data->state = LV_INDEV_STATE_REL;
         }
     }
