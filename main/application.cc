@@ -63,6 +63,19 @@ void Application::Initialize() {
     auto& board = Board::GetInstance();
     SetDeviceState(kDeviceStateStarting);
 
+    // 读取 watch_net 配置（NVS 键名必须 ≤15 字符）
+    {
+        Settings net_settings("watch_net", false);
+        net_always_online_ = net_settings.GetBool("always_online", true);
+        net_awake_on_chg_  = net_settings.GetBool("awake_on_chg", true);
+        net_low_pwr_batt_  = net_settings.GetBool("low_pwr_batt", true);
+        net_dim_after_s_   = net_settings.GetInt("dim_after_s", 30);
+        if (net_dim_after_s_ <= 0) net_dim_after_s_ = 30;
+        ESP_LOGI(TAG, "watch_net: always_online=%d awake_on_chg=%d low_pwr_batt=%d dim_after_s=%d",
+                 (int)net_always_online_, (int)net_awake_on_chg_, (int)net_low_pwr_batt_,
+                 net_dim_after_s_);
+    }
+
     // Setup the display
     auto display = board.GetDisplay();
     display->SetupUI();
@@ -280,27 +293,68 @@ void Application::Run() {
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
 
-            // 空闲降亮度：30 秒无操作 → 亮度 10
-            idle_ticks_++;
-            if (idle_ticks_ >= 30 && !dimmed_) {
-                dimmed_ = true;
-                auto backlight = Board::GetInstance().GetBacklight();
-                if (backlight) {
-                    backlight->SetBrightness(10, false);
-                    ESP_LOGI(TAG, "Idle 30s, dimmed brightness to 10");
+            // ---- 充电状态（1Hz 读 PMIC，和状态栏同源）----
+            int battery_level = 0;
+            bool charging = false, discharging = false;
+            bool batt_ok = Board::GetInstance().GetBatteryLevel(battery_level, charging, discharging);
+            bool is_charging = batt_ok && charging;
+
+            // 空闲降亮度：充电时可配置为不降（挂绳/桌面摆放场景）
+            if (is_charging && net_awake_on_chg_) {
+                idle_ticks_ = 0;
+                if (dimmed_) {
+                    dimmed_ = false;
+                    auto backlight = Board::GetInstance().GetBacklight();
+                    if (backlight) {
+                        backlight->RestoreBrightness();
+                        ESP_LOGI(TAG, "Charging, keep awake");
+                    }
                 }
-            } else if (idle_ticks_ < 30 && dimmed_) {
-                dimmed_ = false;
-                auto backlight = Board::GetInstance().GetBacklight();
-                if (backlight) {
-                    backlight->RestoreBrightness();
-                    ESP_LOGI(TAG, "Activity resumed, restored brightness");
+            } else {
+                idle_ticks_++;
+                if (idle_ticks_ >= net_dim_after_s_ && !dimmed_) {
+                    dimmed_ = true;
+                    auto backlight = Board::GetInstance().GetBacklight();
+                    if (backlight) {
+                        backlight->SetBrightness(10, false);
+                        ESP_LOGI(TAG, "Idle %ds, dimmed brightness to 10", net_dim_after_s_);
+                    }
+                } else if (idle_ticks_ < net_dim_after_s_ && dimmed_) {
+                    dimmed_ = false;
+                    auto backlight = Board::GetInstance().GetBacklight();
+                    if (backlight) {
+                        backlight->RestoreBrightness();
+                        ESP_LOGI(TAG, "Activity resumed, restored brightness");
+                    }
                 }
+            }
+
+            // 充电/拔电切省电档（电池时允许 WiFi 省电换续航）
+            if (batt_ok && net_low_pwr_batt_ && is_charging != last_charging_) {
+                last_charging_ = is_charging;
+                Board::GetInstance().SetPowerSaveLevel(
+                    is_charging ? PowerSaveLevel::PERFORMANCE : PowerSaveLevel::LOW_POWER);
+                ESP_LOGI(TAG, "Power save -> %s",
+                         is_charging ? "PERFORMANCE (charging)" : "LOW_POWER (battery)");
+            }
+
+            // 常在线看门狗：每 30 秒补一次链（开机/掉线/服务端踢连接都能自愈）
+            if (net_always_online_ && clock_ticks_ % 30 == 0) {
+                EnsureAlwaysOnline();
             }
 
             // Print debug info every 10 seconds
             if (clock_ticks_ % 10 == 0) {
                 SystemInfo::PrintHeapStats();
+            }
+
+            // 聆听超时: 20 秒无语音 → 回待命
+            if (listening_start_time_ > 0) {
+                int64_t elapsed = (esp_timer_get_time() - listening_start_time_) / 1000;
+                if (elapsed > 20000) {
+                    SetDeviceState(kDeviceStateIdle);
+                    listening_start_time_ = 0;
+                }
             }
         }
     }
@@ -375,6 +429,9 @@ void Application::HandleActivationDoneEvent() {
         // Play the success sound to indicate the device is ready
         audio_service_.PlaySound(Lang::Sounds::OGG_SUCCESS);
     });
+
+    // 开机常连：主动建立音频通道（等效 StackChan 常在线），失败由 30s 看门狗重试
+    EnsureAlwaysOnline();
 }
 
 void Application::ActivationTask() {
@@ -586,6 +643,18 @@ void Application::InitializeProtocol() {
             auto state = cJSON_GetObjectItem(root, "state");
             if (strcmp(state->valuestring, "start") == 0) {
                 tts_start_pending_.store(true);  // 立即放行先到的音频帧（gate 竞态加固）
+
+                // 主动推送/播报 → 震一下；正常对话的回答不震。
+                // 判据不是设备状态 —— 实测推送到达时设备常停在 Listening（对话结束后不进 Idle），
+                // 用"本轮有没有用户语音"更可靠：正常对话前一定先收到 stt，主动推送没有。
+                const bool is_push = !user_spoke_for_turn_;
+                user_spoke_for_turn_ = false;
+                ESP_LOGI(TAG, "tts start: is_push=%d -> %s", (int)is_push,
+                         is_push ? "vibrate" : "no-vibrate");
+                if (is_push) {
+                    Board::GetInstance().Vibrate(120, 100);
+                }
+
                 Schedule([this]() {
                     aborted_ = false;
                     // 通道未开先开（MQTT 创建 UDP / WS 创建连接），修复「假 Speaking」无声；
@@ -603,7 +672,9 @@ void Application::InitializeProtocol() {
                 Schedule([this]() {
                     if (GetDeviceState() == kDeviceStateSpeaking) {
                         if (listening_mode_ == kListeningModeManualStop) {
-                            SetDeviceState(kDeviceStateIdle);
+                            SetDeviceState(kDeviceStateListening);
+                            // 手动对话: 播完后聆听 20 秒，超时自动回待命
+                            listening_start_time_ = esp_timer_get_time();
                         } else {
                             SetDeviceState(kDeviceStateListening);
                         }
@@ -622,6 +693,7 @@ void Application::InitializeProtocol() {
             auto text = cJSON_GetObjectItem(root, "text");
             if (cJSON_IsString(text)) {
                 ESP_LOGI(TAG, ">> %s", text->valuestring);
+                user_spoke_for_turn_ = true;  // 本轮是用户语音触发的对话（不是主动推送）
                 Schedule([display, message = std::string(text->valuestring)]() {
                     display->SetChatMessage("user", message.c_str());
                 });
@@ -806,8 +878,61 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
     SetListeningMode(mode);
 }
 
+// 常在线：只建立音频通道并回到 Idle，不进入聆听（不 SendStartListening）。
+// 用于开机自动建链 / 掉线自愈。OpenAudioChannel 阻塞 ≤10s，必须在 Schedule 里跑。
+void Application::EnsureAlwaysOnline() {
+    if (!net_always_online_) {
+        return;
+    }
+    if (protocol_ == nullptr || protocol_->IsAudioChannelOpened()) {
+        return;
+    }
+    if (GetDeviceState() != kDeviceStateIdle) {
+        return;   // 正在听/说/连接中，别插队
+    }
+
+    SetDeviceState(kDeviceStateConnecting);
+    Schedule([this]() {
+        if (GetDeviceState() != kDeviceStateConnecting) {
+            return;
+        }
+        auto& board = Board::GetInstance();
+        board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+        if (protocol_ && !protocol_->IsAudioChannelOpened()) {
+            if (!protocol_->OpenAudioChannel()) {
+                ESP_LOGW(TAG, "always-online: open audio channel failed");
+                SetDeviceState(kDeviceStateIdle);
+                return;
+            }
+        }
+        SetDeviceState(kDeviceStateIdle);   // 只保持链路，不进 Listening
+        ESP_LOGI(TAG, "always-online: connected");
+    });
+}
+
+void Application::SetAlwaysOnline(bool on) {
+    net_always_online_ = on;
+    Settings s("watch_net", true);
+    s.SetBool("always_online", on);
+    ESP_LOGI(TAG, "always_online -> %d", (int)on);
+    if (on) {
+        // 从 LVGL/设置菜单上下文回来，转主任务再建链
+        Schedule([this]() { EnsureAlwaysOnline(); });
+    }
+}
+
+void Application::SetAwakeOnCharge(bool on) {
+    net_awake_on_chg_ = on;
+    Settings s("watch_net", true);
+    s.SetBool("awake_on_chg", on);
+    ESP_LOGI(TAG, "awake_on_chg -> %d", (int)on);
+}
+
 void Application::HandleStartListeningEvent() {
     auto state = GetDeviceState();
+    
+    // 用户开始说话/按按钮时，重置聆听超时
+    listening_start_time_ = 0;
     
     if (state == kDeviceStateActivating) {
         SetDeviceState(kDeviceStateIdle);

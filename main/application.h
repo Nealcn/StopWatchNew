@@ -67,6 +67,15 @@ public:
 
     DeviceState GetDeviceState() const { return state_machine_.GetState(); }
     bool IsVoiceDetected() const { return audio_service_.IsVoiceDetected(); }
+
+    /**
+     * 状态机（供组件注册状态变化回调，例如看板卡片在用户再次开口时收起）
+     */
+    DeviceStateMachine& GetStateMachine() { return state_machine_; }
+
+    // 本轮是否有用户语音（收到过 stt）。用于区分"正常对话的回答"和"主动推送"：
+    // 正常对话前一定先来 stt；主动推送（/mcp/device/speak）没有。
+    bool user_spoke_for_turn_ = false;
     
     /**
      * Request state transition
@@ -118,6 +127,12 @@ public:
     void PlaySound(const std::string_view& sound);
     AudioService& GetAudioService() { return audio_service_; }
 
+    // 常在线 / 充电不降亮 开关（写 NVS "watch_net"，键名 ≤15 字符）
+    bool IsAlwaysOnline() const { return net_always_online_; }
+    void SetAlwaysOnline(bool on);
+    bool IsAwakeOnCharge() const { return net_awake_on_chg_; }
+    void SetAwakeOnCharge(bool on);
+
     /**
      * Reset idle timer (called on touch/button/voice activity)
      */
@@ -154,11 +169,20 @@ private:
     bool assets_version_checked_ = false;
     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
     int clock_ticks_ = 0;
+    int64_t listening_start_time_ = 0;  // 聆听超时计时起点(微秒), 0=未计时
     TaskHandle_t activation_task_handle_ = nullptr;
 
     // 空闲自动降亮度
     std::atomic<int> idle_ticks_{0};
     std::atomic<bool> dimmed_{false};
+
+    // 常在线 / 充电不降亮（NVS 命名空间 "watch_net"）
+    // 注意：NVS 键名硬上限 15 字符，别用长名字（超长写入会 ESP_ERROR_CHECK abort）
+    bool net_always_online_ = true;   // always_online : 开机自动建链 + 30s 看门狗
+    bool net_awake_on_chg_  = true;   // awake_on_chg  : 充电时不降亮度
+    bool net_low_pwr_batt_  = true;   // low_pwr_batt  : 电池时允许 WiFi 无省电
+    int  net_dim_after_s_   = 30;     // dim_after_s   : 电池下多少秒无操作降亮度
+    bool last_charging_     = false;
 
 
     // Event handlers
@@ -171,6 +195,8 @@ private:
     void HandleActivationDoneEvent();
     void HandleWakeWordDetectedEvent();
     void ContinueOpenAudioChannel(ListeningMode mode);
+    // 常在线：只把音频通道建立起来并回到 Idle（不进入聆听），失败下次看门狗再试
+    void EnsureAlwaysOnline();
     void ContinueWakeWordInvoke(const std::string& wake_word);
 
     // Activation task (runs in background)

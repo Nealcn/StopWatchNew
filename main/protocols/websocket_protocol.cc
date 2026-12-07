@@ -82,7 +82,10 @@ bool WebsocketProtocol::IsAudioChannelOpened() const {
 
 void WebsocketProtocol::CloseAudioChannel(bool send_goodbye) {
     (void)send_goodbye;  // Websocket doesn't need to send goodbye message
-    // 不再标记主动关闭：按钮中断后也允许自动重连（设备保持常在线，推送随时可达）
+    if (keep_alive_task_ != nullptr) {
+        vTaskDelete(keep_alive_task_);
+        keep_alive_task_ = nullptr;
+    }
     if (reconnect_task_ != nullptr) {
         vTaskDelete(reconnect_task_);
         reconnect_task_ = nullptr;
@@ -92,7 +95,7 @@ void WebsocketProtocol::CloseAudioChannel(bool send_goodbye) {
 
 bool WebsocketProtocol::OpenAudioChannel() {
     deliberate_close_ = false;
-    reconnect_delay_sec_ = 30;
+    reconnect_delay_sec_ = 5;   // 常在线场景：首档退避 5s，盲区不要太长
     if (reconnect_task_ != nullptr) {
         vTaskDelete(reconnect_task_);
         reconnect_task_ = nullptr;
@@ -221,7 +224,25 @@ bool WebsocketProtocol::ConnectInternal() {
         on_audio_channel_opened_();
     }
 
+    // 启动保活 Ping: 每 30s 发一次, 防止 NAT/路由器断开空闲连接
+    if (keep_alive_task_ == nullptr) {
+        xTaskCreate(KeepAliveTask, "ws_keepalive", 2048, this, 1, &keep_alive_task_);
+    }
     return true;
+}
+
+void WebsocketProtocol::KeepAliveTask(void* arg) {
+    auto* self = static_cast<WebsocketProtocol*>(arg);
+    while (true) {
+        vTaskDelay(pdMS_TO_TICKS(30000));
+        if (self->websocket_ && self->websocket_->IsConnected() && !self->deliberate_close_) {
+            self->websocket_->Ping();
+        } else {
+            break;
+        }
+    }
+    self->keep_alive_task_ = nullptr;
+    vTaskDelete(nullptr);
 }
 
 void WebsocketProtocol::ScheduleReconnect() {
@@ -231,8 +252,8 @@ void WebsocketProtocol::ScheduleReconnect() {
     if (deliberate_close_) {
         return;
     }
-    if (reconnect_delay_sec_ < 30) {
-        reconnect_delay_sec_ = 30;
+    if (reconnect_delay_sec_ < 5) {
+        reconnect_delay_sec_ = 5;
     }
     ESP_LOGI(TAG, "Scheduling reconnect in %d s", reconnect_delay_sec_);
     xTaskCreate(ReconnectTask, "ws_reconnect", 4096, this, 1, &reconnect_task_);
@@ -267,7 +288,7 @@ void WebsocketProtocol::ReconnectTask(void* arg) {
     bool ok = self->ConnectInternal();
     if (ok) {
         ESP_LOGI(TAG, "Reconnected successfully");
-        self->reconnect_delay_sec_ = 30;
+        self->reconnect_delay_sec_ = 5;
     } else {
         ESP_LOGW(TAG, "Reconnect failed, backoff %d -> %d s", self->reconnect_delay_sec_,
                  std::min(self->reconnect_delay_sec_ * 2, 300));

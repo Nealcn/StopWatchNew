@@ -1,9 +1,9 @@
 CONFIG_BOARD_TYPE_M5STACK_STOPWATCH=y
 CONFIG_SPIRAM_MODE_OCT=y
-# 多服务器 OTA 按序切换：LAN → DDNS(OTA_URL) → 官方云(OTA_FALLBACK_URL,默认)
+# 多服务器 OTA 按序切换：域名(xz.nealtea.cn) → IP 兜底(OTA_URL) → 官方云(OTA_FALLBACK_URL,默认)
 # 设备端可在 NVS ota_url 配置自定义地址（优先级最高）
-CONFIG_OTA_LAN_URL="http://192.168.0.9:8003/xiaozhi/ota/"
-CONFIG_OTA_URL="http://www.nealtea.cn:8003/xiaozhi/ota/"
+CONFIG_OTA_LAN_URL="http://xz.nealtea.cn:8003/xiaozhi/ota/"
+CONFIG_OTA_URL="http://124.221.139.85:8003/xiaozhi/ota/"
 CONFIG_OTA_SKIP_UPDATE_ON_FALLBACK=y
 CONFIG_OTA_LAN_TIMEOUT_MS=3000
 
@@ -76,8 +76,14 @@ CONFIG_LV_USE_ASSERT_STYLE=y
 # Use compressed font
 CONFIG_LV_FONT_FMT_TXT_LARGE=y
 CONFIG_LV_USE_FONT_COMPRESSED=n
+# 缺字形时画方框还是零宽消失：选 n —— AI 字幕是动态中文，内置字体覆盖不全，
+# 方框比"少一个字"更碍眼；设置/语音页已英文化，不依赖兜底
 CONFIG_LV_USE_FONT_PLACEHOLDER=n
 CONFIG_LV_USE_LODEPNG=y
+
+# 看板页（app_board.h）：PNG 解码结果 = 466×466 ARGB8888 = 868624 B，
+# 缓存必须 ≥ 一帧，否则 add_to_cache 失败 → 图片根本不显示（不是画不出来）
+CONFIG_LV_CACHE_DEF_SIZE=1572864
 
 # Enable multiline chat message display (grows upward from bottom, word-wrapped)
 CONFIG_USE_MULTILINE_CHAT_MESSAGE=y
