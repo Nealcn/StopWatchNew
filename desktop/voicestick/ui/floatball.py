@@ -8,6 +8,46 @@ import ctypes
 
 logger = logging.getLogger(__name__)
 
+# ============ WinAPI 置顶 ============
+# 注意：ctypes 默认把 Python int 按 32 位传参，HWND 在 64 位下是 64 位指针。
+# HWND_TOPMOST 必须显式转成 wintypes.HWND，否则 SetWindowPos 静默失败（返回 0）。
+_user32 = ctypes.windll.user32
+_user32.GetWindowLongW.argtypes = [ctypes.wintypes.HWND, ctypes.c_int]
+_user32.GetWindowLongW.restype = ctypes.c_long
+_user32.SetWindowPos.argtypes = [
+    ctypes.wintypes.HWND, ctypes.wintypes.HWND,
+    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ctypes.wintypes.UINT,
+]
+_user32.SetWindowPos.restype = ctypes.wintypes.BOOL
+_user32.GetWindow.argtypes = [ctypes.wintypes.HWND, ctypes.wintypes.UINT]
+_user32.GetWindow.restype = ctypes.wintypes.HWND
+_user32.IsWindowVisible.argtypes = [ctypes.wintypes.HWND]
+_user32.IsWindowVisible.restype = ctypes.wintypes.BOOL
+_user32.GetWindowThreadProcessId.argtypes = [
+    ctypes.wintypes.HWND, ctypes.POINTER(ctypes.wintypes.DWORD)]
+_user32.GetWindowThreadProcessId.restype = ctypes.wintypes.DWORD
+_user32.GetWindowRect.argtypes = [
+    ctypes.wintypes.HWND, ctypes.POINTER(ctypes.wintypes.RECT)]
+_user32.GetWindowRect.restype = ctypes.wintypes.BOOL
+
+GWL_EXSTYLE = -20
+WS_EX_TOPMOST = 0x00000008
+# HWND_TOPMOST 在 64 位下是 (HWND)-1，必须按指针类型传
+HWND_TOPMOST = ctypes.wintypes.HWND(-1)
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOACTIVATE = 0x0010
+SWP_NOOWNERZORDER = 0x0200
+GW_HWNDPREV = 0x0003          # 取 z 序中位于本窗口之上的窗口
+_OWN_PID = ctypes.windll.kernel32.GetCurrentProcessId()
+
+
+def _rects_overlap(a, b):
+    """两个 RECT 是否相交"""
+    return not (a.right <= b.left or b.right <= a.left or
+                a.bottom <= b.top or b.bottom <= a.top)
+
 BALL_R = 20           # 40px diameter
 TEXT_W = 280
 TEXT_H = 100
@@ -357,19 +397,67 @@ class FloatingBallWindow(QWidget):
         self.move(x, y)
         self.position_changed.emit()
 
-    # ========== show event: 强制置顶 ==========
+    # ========== 置顶看护 ==========
 
     def _force_topmost(self):
-        """WinAPI 强制 HWND_TOPMOST；已置顶则跳过，SWP_NOACTIVATE 不抢焦点"""
+        """把窗口提到置顶带最上层。
+
+        两个坑（旧实现踩了全中）：
+
+        1. HWND_TOPMOST 在 64 位下是 (HWND)-1，必须按指针类型传。
+           传裸 int -1 会被 ctypes 截成 32 位，SetWindowPos 直接失败（返回 0），
+           置顶从未真正生效过。
+        2. 只看 WS_EX_TOPMOST 样式位判断"是否置顶"是错的 —— 该位只说明窗口
+           属于置顶带，不说明它在置顶带里的位置。别的置顶窗口（如全屏程序、
+           其它应用的悬浮窗）盖上来时，我们的样式位仍然是 1，但视觉上已经被压住，
+           旧逻辑因此永远不修复。
+
+        现在改成：样式位丢失 → 补上；样式位在但有"别人家的置顶窗口"压在
+        上方且与本窗口相交 → 重新提到最上层。
+        """
         try:
-            hwnd = int(self.winId())
-            ex = ctypes.windll.user32.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE
-            if not (ex & 0x00000008):  # WS_EX_TOPMOST 丢失才补
-                ctypes.windll.user32.SetWindowPos(
-                    hwnd, -1, 0, 0, 0, 0,
-                    0x0002 | 0x0001 | 0x0010)  # HWND_TOPMOST | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+            hwnd = ctypes.wintypes.HWND(int(self.winId()))
+            ex = _user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            need = not (ex & WS_EX_TOPMOST)
+            if not need:
+                need = self._covered_by_foreign_topmost(hwnd)
+            if not need:
+                return
+            ok = _user32.SetWindowPos(
+                hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER)
+            if not ok:
+                logger.warning("SetWindowPos(HWND_TOPMOST) 失败")
         except Exception:
-            pass
+            logger.exception("强制置顶失败")
+
+    def _covered_by_foreign_topmost(self, hwnd):
+        """本窗口上方是否存在别的进程的可见置顶窗口，且与本窗口相交。
+
+        遍历 z 序中位于本窗口之上的窗口（GW_HWNDPREV 往"更靠上"方向走）：
+          - 自己的进程（托盘菜单、编辑弹窗等）跳过 —— 那是自家 UI，理应在上层
+          - 非置顶窗口跳过 —— 置顶窗口永远压得住普通窗口，压不住我们
+          - 与本窗口不相交（不挡着球）跳过 —— 不打扰用户
+        """
+        my_rect = ctypes.wintypes.RECT()
+        if not _user32.GetWindowRect(hwnd, ctypes.byref(my_rect)):
+            return False
+        above = _user32.GetWindow(hwnd, GW_HWNDPREV)
+        guard = 0
+        while above and guard < 64:
+            guard += 1
+            if _user32.IsWindowVisible(above):
+                pid = ctypes.wintypes.DWORD()
+                _user32.GetWindowThreadProcessId(above, ctypes.byref(pid))
+                if pid.value != _OWN_PID:
+                    ex = _user32.GetWindowLongW(above, GWL_EXSTYLE)
+                    if ex & WS_EX_TOPMOST:
+                        r = ctypes.wintypes.RECT()
+                        if _user32.GetWindowRect(above, ctypes.byref(r)):
+                            if _rects_overlap(my_rect, r):
+                                return True
+            above = _user32.GetWindow(above, GW_HWNDPREV)
+        return False
 
     def showEvent(self, event):
         super().showEvent(event)
