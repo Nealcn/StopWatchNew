@@ -228,33 +228,21 @@ class SettingsDialog(QDialog):
         llm_layout.addLayout(self._row(self._llm_model, "模型："))
         outer.addWidget(llm_box)
 
-        # ========== 4. LLM 润色 ==========
-        polish_box = QGroupBox("LLM 润色")
-        polish_layout = QVBoxLayout(polish_box)
-        polish_layout.setSpacing(10)
-        polish_layout.setContentsMargins(10, 12, 10, 10)
-        self._polish_check = QCheckBox("启用 LLM 润色")
-        self._polish_check.setChecked(self._config.enable_polish)
-        polish_layout.addLayout(self._row_check(self._polish_check))
-        self._polish_prompt = QTextEdit()
-        self._polish_prompt.setPlainText(self._config.polish_prompt)
-        self._polish_prompt.setPlaceholderText("你是一个中文润色助手...")
-        self._polish_prompt.setFixedHeight(88)
-        polish_layout.addLayout(self._row(self._polish_prompt, "提示词："))
-        outer.addWidget(polish_box)
-
-        # ========== 5. 自动成稿 ==========
-        auto_box = QGroupBox("自动成稿")
+        # ========== 4. 成稿 ==========
+        # 自动成稿与悬浮球「成稿」按钮共用同一开关和提示词
+        auto_box = QGroupBox("成稿")
         auto_layout = QVBoxLayout(auto_box)
         auto_layout.setSpacing(10)
         auto_layout.setContentsMargins(10, 12, 10, 10)
         self._auto_polish_check = QCheckBox("识别完成后自动成稿（失败时静默用原文）")
         self._auto_polish_check.setChecked(self._config.enable_auto_polish)
+        self._auto_polish_check.setToolTip(
+            "关闭后既不自动成稿，也不显示悬浮球的「成稿」按钮")
         auto_layout.addLayout(self._row_check(self._auto_polish_check))
         self._auto_polish_prompt = QTextEdit()
         self._auto_polish_prompt.setPlainText(self._config.auto_polish_prompt)
         self._auto_polish_prompt.setPlaceholderText("你是语音转写的成稿助手...")
-        self._auto_polish_prompt.setFixedHeight(120)
+        self._auto_polish_prompt.setFixedHeight(160)
         auto_layout.addLayout(self._row(self._auto_polish_prompt, "成稿提示词："))
         self._auto_polish_timeout = QLineEdit(str(self._config.auto_polish_timeout))
         self._auto_polish_timeout.setPlaceholderText("8.0")
@@ -315,8 +303,6 @@ class SettingsDialog(QDialog):
         self._config.llm_base_url = self._llm_url.text().strip()
         self._config.llm_api_key = self._llm_key.text().strip()
         self._config.llm_model = self._llm_model.text().strip()
-        self._config.enable_polish = self._polish_check.isChecked()
-        self._config.polish_prompt = self._polish_prompt.toPlainText().strip()
         self._config.enable_auto_polish = self._auto_polish_check.isChecked()
         self._config.auto_polish_prompt = self._auto_polish_prompt.toPlainText().strip()
         try:

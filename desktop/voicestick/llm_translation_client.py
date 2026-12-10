@@ -113,25 +113,18 @@ class LLMTranslationClient:
             logger.info("LLM 翻译: '%s' → '%s'", text[:50], result.text[:50])
         return result
 
-    async def polish(self, text: str, system_prompt: str) -> LLMTranslationResult:
-        """润色文本，使用自定义 system_prompt"""
-        result = await self.complete(system_prompt, text)
-        if not result.error:
-            logger.info("LLM 润色: '%s' → '%s'", text[:50], result.text[:50])
-        return result
-
     async def polish_final(self, text: str, system_prompt: str,
                            segments: Optional[list] = None,
                            temperature: float = 0.3,
                            max_tokens: int = 2048,
                            timeout: float = 6.0) -> LLMTranslationResult:
-        """自动成稿：把口述整理成可直接发送的成稿。
+        """成稿：把口述整理成可直接发送的成稿。
+
+        自动成稿（Coordinator）与手动「成稿」按钮共用这一个入口 ——
+        两条路径必须走同一套参数，否则手动补救得不到与自动成稿等价的结果。
 
         segments 为 ASR 分句序列（含是否定稿、起止时间），渲染成上下文块
         追加到 user 消息尾部 —— 模型据此识别用户中途改口，只保留最后一版。
-
-        与 polish() 的区别：成稿要处理改口/清单编号/忠实不增删，提示词不同，
-        采样参数也不同（低温度 + 更长上限）。
 
         timeout 默认 6 秒，小于 Coordinator 侧的总超时上限，
         使「HTTP 层超时」先于「整体超时」触发，回退日志更准确。

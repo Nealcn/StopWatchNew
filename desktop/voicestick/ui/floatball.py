@@ -114,11 +114,11 @@ class FloatingBallWindow(QWidget):
         # 点击文字区域 → 弹出编辑对话框（悬浮球自身禁止激活，无法直接编辑）
         self._edit.installEventFilter(self)
 
-        # ---- buttons (清除/复制/润色/翻译/保存) ----
-        # 未启用的功能不展示对应按钮（润色/翻译分别由设置页开关控制）
+        # ---- buttons (清除/复制/成稿/翻译/保存) ----
+        # 未启用的功能不展示对应按钮（成稿/翻译分别由设置页开关控制）
         self._side_btns = []
         self._btn_by_label = {}
-        for label in ("清除", "复制", "润色", "翻译", "保存"):
+        for label in ("清除", "复制", "成稿", "翻译", "保存"):
             b = _FuncBtn(label, self)
             b.clicked.connect(lambda checked, lbl=label: self._on_btn(lbl))
             b.hide()
@@ -202,7 +202,7 @@ class FloatingBallWindow(QWidget):
         self._translate_cb = translate_cb
 
     def set_polish_enabled(self, enabled: bool):
-        """设置页「启用 LLM 润色」——关闭后不展示「润色」按钮"""
+        """设置页「自动成稿」开关——关闭后不展示「成稿」按钮"""
         self._polish_enabled = enabled
         self._refresh_btns()
 
@@ -215,7 +215,7 @@ class FloatingBallWindow(QWidget):
         """当前应展示的侧边按钮（按功能开关过滤）"""
         visible = []
         for label, b in self._btn_by_label.items():
-            if label == "润色" and not self._polish_enabled:
+            if label == "成稿" and not self._polish_enabled:
                 continue
             if label == "翻译" and not self._translate_enabled:
                 continue
@@ -543,12 +543,12 @@ class FloatingBallWindow(QWidget):
             return
         # 异步操作通过 QTimer.singleShot 在后台运行
         # 未启用的功能按钮本就不展示，这里只做防御性拦截
-        if label == "润色":
+        if label == "成稿":
             if not self._polish_enabled:
                 return
             if self._polish_cb and t:
                 self._edit.setPlainText("整理中…")
-                QTimer.singleShot(50, lambda: self._run_async(self._polish_cb, t, "润色"))
+                QTimer.singleShot(50, lambda: self._run_async(self._polish_cb, t, "成稿"))
             elif not t:
                 self.show_toast("暂无内容")
             return
@@ -578,9 +578,9 @@ class FloatingBallWindow(QWidget):
         """Run callback (now sync) and update text on completion
 
         成功时同时写剪贴板 —— 悬浮球显示和剪贴板必须一致，
-        否则用户看到润色后的文字、Ctrl+V 却粘到润色前的旧文本。
+        否则用户看到成稿后的文字、Ctrl+V 却粘到成稿前的旧文本。
 
-        label 为功能名（润色/翻译），用于完成提示；
+        label 为功能名（成稿/翻译），用于完成提示；
         失败时直接显示后端返回的错误信息。
         """
         try:

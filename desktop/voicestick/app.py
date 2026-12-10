@@ -77,7 +77,8 @@ class VoiceStickApp:
             polish_cb=self._polish_text,
             translate_cb=self._translate_text,
         )
-        self._floatball.set_polish_enabled(self._config.enable_polish)
+        # 「成稿」按钮与自动成稿共用同一个开关：关掉 LLM 成稿就一并隐藏按钮
+        self._floatball.set_polish_enabled(self._config.enable_auto_polish)
         self._floatball.set_translate_enabled(self._config.enable_translation)
 
         # 状态
@@ -92,11 +93,6 @@ class VoiceStickApp:
             base_url=self._config.llm_base_url,
             model=self._config.llm_model,
             target_language=self._config.translation_target,
-        )
-        self._coordinator.configure_polish(
-            enabled=self._config.enable_polish,
-            prompt=self._config.polish_prompt,
-            before_translate=(self._config.polish_position == "before_translate"),
         )
         # 自动成稿（识别完成后自动生成成稿，失败静默回退原文）
         self._coordinator.set_auto_polish(
@@ -305,20 +301,15 @@ class VoiceStickApp:
                 model=self._config.llm_model,
                 target_language=self._config.translation_target,
             )
-            self._coordinator.configure_polish(
-                enabled=self._config.enable_polish,
-                prompt=self._config.polish_prompt,
-                before_translate=(self._config.polish_position == "before_translate"),
-            )
-            # 自动成稿设置热生效（无需重启，下一次识别即生效）
+            # 成稿设置热生效（无需重启，下一次识别即生效）
             self._coordinator.set_auto_polish(
                 enabled=self._config.enable_auto_polish,
                 prompt=self._config.auto_polish_prompt,
                 timeout=self._config.auto_polish_timeout,
             )
-            # 手动润色开关热生效
-            self._floatball.set_polish_enabled(self._config.enable_polish)
-        self._floatball.set_translate_enabled(self._config.enable_translation)
+            # 按钮显隐：「成稿」与自动成稿共用同一个开关
+            self._floatball.set_polish_enabled(self._config.enable_auto_polish)
+            self._floatball.set_translate_enabled(self._config.enable_translation)
 
     def _show_about(self):
         QMessageBox.about(
@@ -390,19 +381,22 @@ class VoiceStickApp:
         self._floatball.set_connected(False)
 
     def _polish_text(self, text: str):
-        """同步包装：调用 LLM 润色（通过后台事件循环）"""
+        """同步包装：手动「成稿」按钮（通过后台事件循环）
+
+        走 Coordinator.polish_text —— 与自动成稿同一套提示词/参数/分句，
+        这样自动成稿失败后手动补救才拿得到等价结果。
+        """
         import asyncio
         from .llm_translation_client import LLMTranslationResult
         if not self._coordinator._translator.is_configured:
             return LLMTranslationResult("", error="LLM 未配置（设置中填写 API Key）")
-        prompt = self._config.polish_prompt
         fut = asyncio.run_coroutine_threadsafe(
-            self._coordinator._translator.polish(text, prompt), self._loop)
+            self._coordinator.polish_text(text), self._loop)
         try:
             return fut.result(timeout=15)
         except Exception as e:
-            logger.error("润色调用异常: %s", e)
-            return LLMTranslationResult("", error=f"润色失败: {e}")
+            logger.error("成稿调用异常: %s", e)
+            return LLMTranslationResult("", error=f"成稿失败: {e}")
 
     def _translate_text(self, text: str):
         """同步包装：调用 LLM 翻译（通过后台事件循环）"""

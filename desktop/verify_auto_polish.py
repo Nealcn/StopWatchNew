@@ -415,6 +415,100 @@ async def case_status_marker():
                            "voicestick", "app.py"), encoding="utf-8").read())
 
 
+async def case_merged_polish():
+    """合并后：手动成稿与自动成稿走同一套参数和提示词"""
+    print("\n[用例] 手动成稿与自动成稿一致性")
+    from voicestick.config import DEFAULT_AUTO_POLISH_PROMPT
+
+    # 1) 提示词契约：不得回答用户提出的问题
+    p = DEFAULT_AUTO_POLISH_PROMPT
+    check("提示词-声明不是对话助手", "不是「对话助手」" in p or "不是对话助手" in p)
+    check("提示词-要求不回答问题", "不要回答它" in p and "不要执行它" in p)
+    check("提示词-问句保持问句", "疑问句仍然是疑问句" in p)
+    check("提示词-不得补全想要的回复", "不要补全它想得到的回复" in p)
+
+    # 2) 手动成稿入口复用 polish_final，且带上当前分句
+    captured = patch_llm_http(lambda payload: FakeResp(content="后天提醒我。"))
+    coord, ble, asr = make_coordinator()
+    segs = [AsrSegment(text="明天", definite=False, start_time=0, end_time=900),
+            AsrSegment(text="后天", definite=True, start_time=900, end_time=1800)]
+    coord._on_asr_segment(segs)
+
+    result = await coord.polish_text("明天不对，后天提醒我。")
+    payload = captured.get("last_payload")
+    check("手动成稿-返回成功", result.error is None and result.text == "后天提醒我。",
+          f"实际={result}")
+    if payload:
+        user_msg = payload["messages"][1]["content"]
+        check("手动成稿-带分句", "分句序列" in user_msg and "后天" in user_msg,
+              f"msg={user_msg[:80]!r}")
+        check("手动成稿-temperature=0.3", payload.get("temperature") == 0.3)
+        check("手动成稿-max_tokens=2048", payload.get("max_tokens") == 2048)
+
+    # 3) 自动与手动使用同一份 system prompt
+    captured2 = patch_llm_http(lambda payload: FakeResp(content="成稿"))
+    coord2, ble2, asr2 = make_coordinator()
+    coord2._on_asr_segment(segs)
+    await coord2.polish_text("文本")
+    manual_sys = captured2.get("last_payload", {}).get("messages", [{}])[0].get("content")
+
+    captured3 = patch_llm_http(lambda payload: FakeResp(content="成稿"))
+    coord3, ble3, asr3 = make_coordinator()
+    coord3._on_asr_segment(segs)
+    await coord3._on_asr_final("文本")
+    auto_sys = captured3.get("last_payload", {}).get("messages", [{}])[0].get("content")
+
+    check("自动与手动使用同一 system prompt", manual_sys == auto_sys and bool(manual_sys))
+
+
+async def case_segments_isolation():
+    """分句跨轮不残留"""
+    print("\n[用例] 分句跨轮隔离")
+    patch_llm_http(lambda payload: FakeResp(content="成稿"))
+    coord, ble, asr = make_coordinator()
+
+    # 第一轮有分句
+    coord._on_asr_segment([AsrSegment(text="明天", definite=False),
+                           AsrSegment(text="后天", definite=True)])
+    await coord._on_asr_final("第一轮")
+    check("分句-第一轮后被清空", coord._last_segments == [],
+          f"实际={coord._last_segments}")
+
+    # 第二轮没有分句
+    captured = patch_llm_http(lambda payload: FakeResp(content="成稿"))
+    await coord._on_asr_final("第二轮")
+    user_msg = captured.get("last_payload", {}).get("messages", [{}, {"content": ""}])[1]["content"]
+    check("分句-第二轮不含第一轮分句", "分句序列" not in user_msg and "明天" not in user_msg,
+          f"msg={user_msg[:80]!r}")
+    check("分句-第二轮 user 消息就是原文", user_msg == "第二轮", f"msg={user_msg!r}")
+
+
+async def case_generic_response_segments():
+    """通用响应格式（MESSAGE_RESPONSE）也要解析分句"""
+    print("\n[用例] 通用响应格式解析分句")
+    from voicestick import asr_protocol as proto
+    from voicestick.asr_client import AsrClient
+
+    client = AsrClient.__new__(AsrClient)
+    client.on_partial = None
+    client.on_final = None
+    client.on_segment = None
+    client.on_error = None
+    got, finals = [], []
+    client.on_segment = lambda segs: got.append(segs)
+    client.on_final = lambda t: finals.append(t)
+
+    raw = ('{"result":{"text":"后天提醒我","utterances":['
+           '{"text":"明天","definite":false,"start_time":0,"end_time":900},'
+           '{"text":"后天","definite":true,"start_time":900,"end_time":1800}]}}')
+    resp = proto.AsrResponse(is_error=False, is_final=True,
+                             text="后天提醒我", raw=raw)
+    client._handle_asr_response(resp)
+    check("通用格式-on_segment 被触发", len(got) == 1, f"实际={len(got)}")
+    check("通用格式-分句数量", got and len(got[0]) == 2)
+    check("通用格式-on_final 收到文本", finals == ["后天提醒我"], f"实际={finals}")
+
+
 async def main():
     await case_success()
     await case_fallbacks()
@@ -423,6 +517,9 @@ async def main():
     await case_truncation()
     await case_llm_defaults()
     await case_status_marker()
+    await case_merged_polish()
+    await case_segments_isolation()
+    await case_generic_response_segments()
 
     print(f"\n{'=' * 46}")
     print(f"通过 {len(PASSED)} 项，失败 {len(FAILED)} 项")

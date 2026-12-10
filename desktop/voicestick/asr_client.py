@@ -181,8 +181,10 @@ class AsrClient:
         # 先尝试事件响应格式
         ev = proto.parse_event_response(data)
         if ev:
+            # payload 截断到 600 字符 —— 分句信息在 result.utterances 里，
+            # 截太短会看不到（排查「成稿没处理改口」时需要）
             logger.debug("  → 事件 id=%d 名称=%s payload=%s",
-                         ev.event_id, ev.event_name, ev.payload_text[:200] if ev.payload_text else "(空)")
+                         ev.event_id, ev.event_name, ev.payload_text[:600] if ev.payload_text else "(空)")
             self._handle_event(ev)
             return
 
@@ -243,6 +245,12 @@ class AsrClient:
             return
         if resp.is_final:
             logger.debug("ASR 最终结果: %s", resp.text[:200])
+            # 通用响应格式同样要解析分句 —— 之前这条路径完全没解析，
+            # 导致走 MESSAGE_RESPONSE 格式时成稿永远拿不到改口信息
+            if resp.raw:
+                segments = proto.parse_utterances(resp.raw)
+                if segments and self.on_segment:
+                    self.on_segment(segments)
             if resp.text and self.on_final:
                 self.on_final(resp.text)
         else:

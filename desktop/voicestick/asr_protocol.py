@@ -38,6 +38,7 @@ class AsrResponse:
     is_final: bool = False
     text: str = ""
     upgrade_url: Optional[str] = None
+    raw: str = ""      # 原始 JSON body，供解析 utterances 分句用
 
 
 @dataclass
@@ -184,7 +185,8 @@ def parse_response(data: bytes) -> Optional[AsrResponse]:
         body = data[offset:offset + payload_size].decode("utf-8", errors="replace")
         # 提取 text 字段（JSON 解析优先，避免取到分句而非定稿）
         text = parse_final_text(body)
-        return AsrResponse(is_error=False, is_final=(flags == 0x03), text=text or body)
+        return AsrResponse(is_error=False, is_final=(flags == 0x03),
+                           text=text or body, raw=body)
 
     if message_type == MESSAGE_ERROR:
         if len(data) < offset + 8:

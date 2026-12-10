@@ -40,9 +40,11 @@ from voicestick.app import VoiceStickApp
 
 
 def main():
-    # 日志
+    # 日志级别可用环境变量覆盖：run_debug.bat 设 VOICESTICK_LOG_LEVEL=DEBUG
+    # 打开 DEBUG 后能看到 ASR 响应的原始 payload（排查 utterances 是否返回）
+    level = os.environ.get("VOICESTICK_LOG_LEVEL", "INFO").upper()
     logging.basicConfig(
-        level=logging.INFO,
+        level=getattr(logging, level, logging.INFO),
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         handlers=[
             logging.StreamHandler(),
