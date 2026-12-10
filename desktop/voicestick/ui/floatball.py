@@ -548,7 +548,7 @@ class FloatingBallWindow(QWidget):
                 return
             if self._polish_cb and t:
                 self._edit.setPlainText("整理中…")
-                QTimer.singleShot(50, lambda: self._run_async(self._polish_cb, t))
+                QTimer.singleShot(50, lambda: self._run_async(self._polish_cb, t, "润色"))
             elif not t:
                 self.show_toast("暂无内容")
             return
@@ -557,7 +557,7 @@ class FloatingBallWindow(QWidget):
                 return
             if self._translate_cb and t:
                 self._edit.setPlainText("翻译中…")
-                QTimer.singleShot(50, lambda: self._run_async(self._translate_cb, t))
+                QTimer.singleShot(50, lambda: self._run_async(self._translate_cb, t, "翻译"))
             elif not t:
                 self.show_toast("暂无内容")
             return
@@ -574,11 +574,14 @@ class FloatingBallWindow(QWidget):
             except Exception as e:
                 self.show_toast(f"保存失败: {e}")
 
-    def _run_async(self, cb, text):
+    def _run_async(self, cb, text, label=""):
         """Run callback (now sync) and update text on completion
 
         成功时同时写剪贴板 —— 悬浮球显示和剪贴板必须一致，
         否则用户看到润色后的文字、Ctrl+V 却粘到润色前的旧文本。
+
+        label 为功能名（润色/翻译），用于完成提示；
+        失败时直接显示后端返回的错误信息。
         """
         try:
             result = cb(text)
@@ -586,7 +589,7 @@ class FloatingBallWindow(QWidget):
                 self._edit.setPlainText(result.text)
                 self._text = result.text
                 QApplication.clipboard().setText(result.text)
-                self.show_toast(result.text[:20] + "…完成")
+                self.show_toast(f"{label}完成" if label else "完成")
             elif result and result.error:
                 self._edit.setPlainText(text)
                 self.show_toast(result.error)
