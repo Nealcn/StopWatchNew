@@ -114,13 +114,16 @@ class FloatingBallWindow(QWidget):
         # 点击文字区域 → 弹出编辑对话框（悬浮球自身禁止激活，无法直接编辑）
         self._edit.installEventFilter(self)
 
-        # ---- buttons (清除/复制/整理/翻译/保存) ----
+        # ---- buttons (清除/复制/润色/翻译/保存) ----
+        # 未启用的功能不展示对应按钮（润色/翻译分别由设置页开关控制）
         self._side_btns = []
+        self._btn_by_label = {}
         for label in ("清除", "复制", "润色", "翻译", "保存"):
             b = _FuncBtn(label, self)
             b.clicked.connect(lambda checked, lbl=label: self._on_btn(lbl))
             b.hide()
             self._side_btns.append(b)
+            self._btn_by_label[label] = b
 
         self._toast = QLabel("", self)
         self._toast.setStyleSheet(
@@ -149,6 +152,9 @@ class FloatingBallWindow(QWidget):
         # LLM callbacks (set externally by app.py)
         self._polish_cb = None
         self._translate_cb = None
+        # 功能开关（由设置页控制）：关闭时对应按钮不展示
+        self._polish_enabled = True
+        self._translate_enabled = True
 
         self._saved_x = self._saved_y = -1
         self._pos_small()
@@ -195,6 +201,33 @@ class FloatingBallWindow(QWidget):
         self._polish_cb = polish_cb
         self._translate_cb = translate_cb
 
+    def set_polish_enabled(self, enabled: bool):
+        """设置页「启用 LLM 润色」——关闭后不展示「润色」按钮"""
+        self._polish_enabled = enabled
+        self._refresh_btns()
+
+    def set_translate_enabled(self, enabled: bool):
+        """设置页「启用 LLM 翻译」——关闭后不展示「翻译」按钮"""
+        self._translate_enabled = enabled
+        self._refresh_btns()
+
+    def _visible_btns(self):
+        """当前应展示的侧边按钮（按功能开关过滤）"""
+        visible = []
+        for label, b in self._btn_by_label.items():
+            if label == "润色" and not self._polish_enabled:
+                continue
+            if label == "翻译" and not self._translate_enabled:
+                continue
+            visible.append(b)
+        return visible
+
+    def _refresh_btns(self):
+        """开关变化后重排按钮（无文本时不显示任何按钮）"""
+        if not self._has_text:
+            return
+        self._relayout()
+
     def load_pos(self, x, y):
         self._saved_x, self._saved_y = x, y
 
@@ -232,8 +265,10 @@ class FloatingBallWindow(QWidget):
             self._pulse.stop()
             self._main.set_border(None)  # 清除脉冲留下的红边
         # 非空闲状态启动 15s 兜底，空闲状态取消
-        busy = ("录音" in s or "识别" in s or "粘贴" in s or
-                "翻译" in s or "润色" in s)
+        # 「（已润色）」只是成稿标记，不代表正在处理 —— 判定前先摘掉
+        probe = s.replace("（已润色）", "")
+        busy = ("录音" in probe or "识别" in probe or "粘贴" in probe or
+                "翻译" in probe or "润色" in probe)
         if busy:
             self._recover.start(15000)
         else:
@@ -322,6 +357,14 @@ class FloatingBallWindow(QWidget):
         m = SHADOW_R
         bsz = 56  # ball widget size
 
+        # 只展示启用的功能按钮；未启用的显式隐藏
+        btns = self._visible_btns()
+        for b in self._side_btns:
+            if b not in btns:
+                b.hide()
+        n = len(btns)
+        total_w = n * bw + max(n - 1, 0) * 4
+
         if right:
             # 球在右
             bx = m  # text left edge
@@ -334,9 +377,8 @@ class FloatingBallWindow(QWidget):
                 tx, ty = m, m + bh + 4
                 self._edit.setGeometry(tx, ty, TEXT_W, TEXT_H)
                 # 按钮在文字上方
-                total_w = len(self._side_btns) * bw + (len(self._side_btns) - 1) * 4
                 btn_x = tx + (TEXT_W - total_w) // 2
-                for i, b in enumerate(self._side_btns):
+                for i, b in enumerate(btns):
                     b.move(btn_x + i * (bw + 4), m)
                     b.show()
             else:
@@ -347,9 +389,8 @@ class FloatingBallWindow(QWidget):
                 self._main.move(w - m - bsz, m)  # top-right
                 tx, ty = m, m + bsz + GAP
                 self._edit.setGeometry(tx, ty, TEXT_W, TEXT_H)
-                total_w = len(self._side_btns) * bw + (len(self._side_btns) - 1) * 4
                 btn_x = tx + (TEXT_W - total_w) // 2
-                for i, b in enumerate(self._side_btns):
+                for i, b in enumerate(btns):
                     b.move(btn_x + i * (bw + 4), ty + TEXT_H + 4)
                     b.show()
         else:
@@ -362,9 +403,8 @@ class FloatingBallWindow(QWidget):
                 self._main.move(m, h - m - bsz)  # bottom-left
                 tx, ty = m + bsz + 8, m + bh + 4
                 self._edit.setGeometry(tx, ty, TEXT_W, TEXT_H)
-                total_w = len(self._side_btns) * bw + (len(self._side_btns) - 1) * 4
                 btn_x = tx + (TEXT_W - total_w) // 2
-                for i, b in enumerate(self._side_btns):
+                for i, b in enumerate(btns):
                     b.move(btn_x + i * (bw + 4), m)
                     b.show()
             else:
@@ -375,9 +415,8 @@ class FloatingBallWindow(QWidget):
                 self._main.move(m, m)
                 tx, ty = m + bsz + 8, m + bsz + GAP
                 self._edit.setGeometry(tx, ty, TEXT_W, TEXT_H)
-                total_w = len(self._side_btns) * bw + (len(self._side_btns) - 1) * 4
                 btn_x = tx + (TEXT_W - total_w) // 2
-                for i, b in enumerate(self._side_btns):
+                for i, b in enumerate(btns):
                     b.move(btn_x + i * (bw + 4), ty + TEXT_H + 4)
                     b.show()
 
@@ -503,7 +542,10 @@ class FloatingBallWindow(QWidget):
             self.show_toast("已复制")
             return
         # 异步操作通过 QTimer.singleShot 在后台运行
+        # 未启用的功能按钮本就不展示，这里只做防御性拦截
         if label == "润色":
+            if not self._polish_enabled:
+                return
             if self._polish_cb and t:
                 self._edit.setPlainText("整理中…")
                 QTimer.singleShot(50, lambda: self._run_async(self._polish_cb, t))
@@ -511,6 +553,8 @@ class FloatingBallWindow(QWidget):
                 self.show_toast("暂无内容")
             return
         if label == "翻译":
+            if not self._translate_enabled:
+                return
             if self._translate_cb and t:
                 self._edit.setPlainText("翻译中…")
                 QTimer.singleShot(50, lambda: self._run_async(self._translate_cb, t))
@@ -531,11 +575,17 @@ class FloatingBallWindow(QWidget):
                 self.show_toast(f"保存失败: {e}")
 
     def _run_async(self, cb, text):
-        """Run callback (now sync) and update text on completion"""
+        """Run callback (now sync) and update text on completion
+
+        成功时同时写剪贴板 —— 悬浮球显示和剪贴板必须一致，
+        否则用户看到润色后的文字、Ctrl+V 却粘到润色前的旧文本。
+        """
         try:
             result = cb(text)
             if result and result.text and not result.error:
                 self._edit.setPlainText(result.text)
+                self._text = result.text
+                QApplication.clipboard().setText(result.text)
                 self.show_toast(result.text[:20] + "…完成")
             elif result and result.error:
                 self._edit.setPlainText(text)

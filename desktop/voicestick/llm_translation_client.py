@@ -16,6 +16,13 @@ class LLMTranslationResult:
     error: Optional[str] = None
 
 
+def _segment_attr(seg, name: str, default=None):
+    """读分句属性，兼容 dataclass 与 dict 两种形态"""
+    if isinstance(seg, dict):
+        return seg.get(name, default)
+    return getattr(seg, name, default)
+
+
 class LLMTranslationClient:
     """使用 LLM 实时翻译 ASR 识别文本"""
 
@@ -37,8 +44,15 @@ class LLMTranslationClient:
     def is_configured(self) -> bool:
         return bool(self._api_key and self._base_url)
 
-    async def complete(self, system_prompt: str, text: str) -> LLMTranslationResult:
-        """通用 LLM 调用：给定 system prompt + 用户文本，返回生成结果"""
+    async def complete(self, system_prompt: str, text: str,
+                       temperature: Optional[float] = None,
+                       max_tokens: Optional[int] = None,
+                       timeout: float = 10.0) -> LLMTranslationResult:
+        """通用 LLM 调用：给定 system prompt + 用户文本，返回生成结果
+
+        temperature / max_tokens 为 None 时保持既有行为（temperature=0、不传 max_tokens），
+        timeout 默认 10 秒与改动前一致 —— 供自动成稿单独调参而不影响翻译/手动润色链路。
+        """
         if not self._api_key:
             return LLMTranslationResult("", error="API Key 未设置")
         if not self._base_url:
@@ -55,12 +69,14 @@ class LLMTranslationClient:
 
         payload = {
             "model": self._model,
-            "temperature": 0,
+            "temperature": 0 if temperature is None else temperature,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": text},
             ],
         }
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
 
         try:
             # 每次调用都创建新会话，避免跨事件循环复用导致 Timeout 异常
@@ -68,7 +84,7 @@ class LLMTranslationClient:
                 await self._session.close()
             self._session = aiohttp.ClientSession()
             resp = await asyncio.wait_for(
-                self._session.post(url, json=payload, headers=headers), timeout=10
+                self._session.post(url, json=payload, headers=headers), timeout=timeout
             )
             if resp.status != 200:
                 body = await resp.text()
@@ -103,6 +119,58 @@ class LLMTranslationClient:
         if not result.error:
             logger.info("LLM 润色: '%s' → '%s'", text[:50], result.text[:50])
         return result
+
+    async def polish_final(self, text: str, system_prompt: str,
+                           segments: Optional[list] = None,
+                           temperature: float = 0.3,
+                           max_tokens: int = 2048,
+                           timeout: float = 6.0) -> LLMTranslationResult:
+        """自动成稿：把口述整理成可直接发送的成稿。
+
+        segments 为 ASR 分句序列（含是否定稿、起止时间），渲染成上下文块
+        追加到 user 消息尾部 —— 模型据此识别用户中途改口，只保留最后一版。
+
+        与 polish() 的区别：成稿要处理改口/清单编号/忠实不增删，提示词不同，
+        采样参数也不同（低温度 + 更长上限）。
+
+        timeout 默认 6 秒，小于 Coordinator 侧的总超时上限，
+        使「HTTP 层超时」先于「整体超时」触发，回退日志更准确。
+        """
+        user_text = text
+        seg_hint = self._render_segments(segments)
+        if seg_hint:
+            user_text = text + seg_hint
+
+        result = await self.complete(system_prompt, user_text,
+                                     temperature=temperature,
+                                     max_tokens=max_tokens,
+                                     timeout=timeout)
+        if result.error:
+            return result
+        if not result.text.strip():
+            return LLMTranslationResult("", error="LLM 返回空内容")
+        logger.info("LLM 成稿: '%s' → '%s'", text[:50], result.text[:50])
+        return result
+
+    @staticmethod
+    def _render_segments(segments: Optional[list]) -> str:
+        """把分句序列渲染成提示词上下文块（无分句时返回空串）"""
+        if not segments:
+            return ""
+        lines = []
+        for i, seg in enumerate(segments):
+            text = _segment_attr(seg, "text")
+            definite = _segment_attr(seg, "definite", False)
+            start = _segment_attr(seg, "start_time", 0)
+            end = _segment_attr(seg, "end_time", 0)
+            mark = "定稿" if definite else "未定"
+            lines.append(f"[{i + 1}]({mark} {start}-{end}ms) {text}")
+        if not lines:
+            return ""
+        return ("\n\n以下是语音识别出的分句序列（带时间戳和是否定稿标记）：\n"
+                + "\n".join(lines)
+                + "\n\n用户中途改口的地方，最终只保留最后那次改口后的版本；"
+                  "被放弃的旧版本必须完全丢弃，不要两者都保留。")
 
     def _chat_completions_url(self) -> Optional[str]:
         base = self._base_url.rstrip("/ \n\r\t")

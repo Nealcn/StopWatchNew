@@ -1,0 +1,438 @@
+#!/usr/bin/env python3
+"""自动成稿自检脚本 — stub 掉 bleak/PyQt5 与 LLM 的 HTTP 层，驱动真实业务代码
+
+用法：cd desktop && python verify_auto_polish.py
+
+设计原则：只替换**最外层**的 IO（bleak / aiohttp），让 LLMTranslationClient、
+Coordinator 的真实代码路径被执行 —— 否则测的是替身而不是实现。
+"""
+import asyncio
+import os
+import sys
+import types
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+# ---- stub bleak（coordinator/ble 链路的第三方依赖）----
+# bleak 是包（ble.backends.device 等子模块），需构造完整的模块树
+_bleak = types.ModuleType("bleak")
+_bleak.__path__ = []
+_bleak.BleakClient = object
+_bleak.BleakScanner = object
+sys.modules.setdefault("bleak", _bleak)
+
+for _name in ("bleak.backends", "bleak.backends.device", "bleak.exc"):
+    _mod = types.ModuleType(_name)
+    _mod.__path__ = []
+    sys.modules.setdefault(_name, _mod)
+
+sys.modules["bleak.backends.device"].BLEDevice = object
+sys.modules["bleak.exc"].BleakError = Exception
+
+from voicestick.coordinator import Coordinator  # noqa: E402
+from voicestick.asr_protocol import AsrSegment  # noqa: E402
+from voicestick.llm_translation_client import LLMTranslationClient  # noqa: E402
+from voicestick import llm_translation_client as llm_mod  # noqa: E402
+
+
+# ==================== LLM HTTP 层替身 ====================
+
+class FakeResp:
+    """模拟 aiohttp 响应"""
+
+    def __init__(self, status=200, content="成稿结果", body=""):
+        self.status = status
+        self._content = content
+        self._body = body
+
+    async def json(self):
+        return {"choices": [{"message": {"content": self._content}}]}
+
+    async def text(self):
+        return self._body
+
+    def release(self):
+        pass
+
+
+class FakeSession:
+    """模拟 aiohttp.ClientSession —— 记录请求体，按脚本设定返回结果"""
+
+    def __init__(self, responder):
+        self._responder = responder
+        self.closed = False
+
+    def post(self, url, json=None, headers=None):
+        CAPTURED["last_payload"] = json
+        resp = self._responder(json)
+
+        class Ctx:
+            """真实 aiohttp 的 _RequestContextManager 既可 await 也可 async with"""
+
+            def __await__(self):
+                return self._run().__await__()
+
+            async def _run(self):
+                if asyncio.iscoroutine(resp):
+                    return await resp
+                if isinstance(resp, Exception):
+                    raise resp
+                return resp
+
+            async def __aenter__(self):
+                return await self._run()
+
+            async def __aexit__(self, *a):
+                return False
+
+        return Ctx()
+
+    async def close(self):
+        self.closed = True
+
+
+RESPONDER = {"fn": lambda payload: FakeResp(content="成稿结果")}
+CAPTURED = {}
+
+
+def patch_llm_http(responder):
+    """把 LLMTranslationClient 用的 aiohttp.ClientSession 换成 FakeSession"""
+    RESPONDER["fn"] = responder
+    CAPTURED.clear()
+
+    def factory(*a, **kw):
+        return FakeSession(RESPONDER["fn"])
+
+    llm_mod.aiohttp.ClientSession = factory
+    return CAPTURED
+
+
+# ==================== Coordinator 替身 ====================
+
+class FakeBle:
+    """记录下发顺序的假 BLE"""
+
+    def __init__(self):
+        self.device_name = "VS-TEST"
+        self.is_connected = True
+        self.calls = []
+
+    async def send_ui_state(self, state: str, text: str = ""):
+        self.calls.append(("ui_state", state))
+
+    async def send_control(self, data: bytes):
+        self.calls.append(("control", data.decode("utf-8", "replace")))
+
+    async def disconnect(self):
+        pass
+
+
+class FakeAsr:
+    def __init__(self):
+        self.on_partial = None
+        self.on_final = None
+        self.on_segment = None
+        self.on_error = None
+
+    async def stop(self):
+        pass
+
+
+def make_coordinator(configured=True):
+    """构造测试用 Coordinator（真实 Coordinator + 真实 LLMTranslationClient）"""
+    ble = FakeBle()
+    asr = FakeAsr()
+    coord = Coordinator(ble, asr)
+    if configured:
+        coord._translator.update_config("test-key", "https://example.invalid/v1",
+                                         "gpt-4o-mini", "English")
+    else:
+        coord._translator.update_config("", "", "gpt-4o-mini", "English")
+    return coord, ble, asr
+
+
+# ==================== 断言工具 ====================
+
+PASSED = []
+FAILED = []
+
+
+def check(name, condition, detail=""):
+    if condition:
+        PASSED.append(name)
+        print(f"  [PASS] {name}")
+    else:
+        FAILED.append((name, detail))
+        print(f"  [FAIL] {name}  {detail}")
+
+
+async def run_final(coord, text):
+    """跑一次 _on_asr_final，返回 (剪贴板内容, 预览内容, 状态列表, 调用顺序)"""
+    clipboard = {}
+    preview = {}
+    statuses = []
+    order = []
+    coord.clipboard_callback = lambda t: clipboard.__setitem__("text", t)
+    coord.on_final_text = lambda t: preview.__setitem__("text", t)
+    coord.on_status = lambda s: statuses.append(s)
+
+    orig_ui = coord._ble.send_ui_state
+    orig_pf = coord._translator.polish_final
+
+    async def spy_ui(state, t=""):
+        order.append("ui_state")
+        await orig_ui(state, t)
+
+    async def spy_pf(*a, **kw):
+        order.append("llm")
+        return await orig_pf(*a, **kw)
+
+    coord._ble.send_ui_state = spy_ui
+    coord._translator.polish_final = spy_pf
+    try:
+        await coord._on_asr_final(text)
+    finally:
+        coord._ble.send_ui_state = orig_ui
+        coord._translator.polish_final = orig_pf
+    return clipboard.get("text"), preview.get("text"), statuses, order
+
+
+# ==================== 用例 ====================
+
+async def case_success():
+    """成稿成功：剪贴板为成稿、状态含（已润色）、固件通知早于成稿"""
+    print("\n[用例] 成稿成功路径")
+    patch_llm_http(lambda payload: FakeResp(content="后天下午三点与客户开会。"))
+    coord, ble, asr = make_coordinator()
+
+    clip, prev, statuses, order = await run_final(
+        coord, "呃这个那个，明天吧不对，后天")
+
+    check("成功-剪贴板为成稿", clip == "后天下午三点与客户开会。", f"实际={clip!r}")
+    check("成功-预览为成稿", prev == "后天下午三点与客户开会。", f"实际={prev!r}")
+    check("成功-状态含（已润色）",
+          any("（已润色）" in s for s in statuses), f"状态={statuses}")
+    check("成功-固件通知早于成稿调用",
+          order and order[0] == "ui_state" and "llm" in order, f"顺序={order}")
+
+
+async def case_fallbacks():
+    """全部回退路径"""
+    print("\n[用例] 回退路径矩阵")
+
+    # 1) LLM 未配置 —— 不该发出任何 HTTP 请求
+    def boom(payload):
+        raise AssertionError("未配置时不应发起 HTTP 请求")
+    patch_llm_http(boom)
+    coord, ble, asr = make_coordinator(configured=False)
+    clip, prev, statuses, _ = await run_final(coord, "原始文字")
+    check("回退-未配置→用原文", clip == "原始文字", f"实际={clip!r}")
+    check("回退-未配置→无（已润色）", not any("（已润色）" in s for s in statuses))
+
+    # 2) 开关关闭 —— 不该发出任何 HTTP 请求
+    patch_llm_http(boom)
+    coord, ble, asr = make_coordinator()
+    coord.set_auto_polish(False, coord._auto_polish_prompt, coord._auto_polish_timeout)
+    clip, prev, statuses, _ = await run_final(coord, "原始文字")
+    check("回退-开关关闭→用原文", clip == "原始文字", f"实际={clip!r}")
+    check("回退-开关关闭→无（已润色）", not any("（已润色）" in s for s in statuses))
+
+    # 3) 各种错误响应
+    for label, status, body in (("401", 401, '{"error":"invalid key"}'),
+                                 ("402", 402, '{"error":"insufficient balance"}'),
+                                 ("5xx", 500, "server error")):
+        patch_llm_http(lambda payload, s=status, b=body: FakeResp(status=s, body=b))
+        coord, ble, asr = make_coordinator()
+        clip, prev, statuses, _ = await run_final(coord, "原始文字")
+        check(f"回退-{label}→用原文", clip == "原始文字", f"实际={clip!r}")
+        check(f"回退-{label}→无（已润色）",
+              not any("（已润色）" in s for s in statuses))
+
+    # 4) 连接失败
+    def conn_error(payload):
+        raise ConnectionError("Cannot connect to host example.invalid:443")
+    patch_llm_http(conn_error)
+    coord, ble, asr = make_coordinator()
+    clip, prev, statuses, _ = await run_final(coord, "原始文字")
+    check("回退-连接失败→用原文", clip == "原始文字", f"实际={clip!r}")
+    check("回退-连接失败→无（已润色）",
+          not any("（已润色）" in s for s in statuses))
+
+    # 5) 返回空内容
+    patch_llm_http(lambda payload: FakeResp(content="   "))
+    coord, ble, asr = make_coordinator()
+    clip, prev, statuses, _ = await run_final(coord, "原始文字")
+    check("回退-空内容→用原文", clip == "原始文字", f"实际={clip!r}")
+    check("回退-空内容→无（已润色）",
+          not any("（已润色）" in s for s in statuses))
+
+    # 6) 超时（外层 wait_for 触发）
+    async def slow(payload):
+        await asyncio.sleep(5)
+        return FakeResp(content="成稿")
+    patch_llm_http(slow)
+    coord, ble, asr = make_coordinator()
+    coord.set_auto_polish(True, coord._auto_polish_prompt, 0.05)
+    clip, prev, statuses, _ = await run_final(coord, "原始文字")
+    check("回退-超时→用原文", clip == "原始文字", f"实际={clip!r}")
+    check("回退-超时→无（已润色）",
+          not any("（已润色）" in s for s in statuses))
+
+    # 7) 意料之外的异常也不能中断流程
+    def kaboom(payload):
+        raise RuntimeError("意外异常")
+    patch_llm_http(kaboom)
+    coord, ble, asr = make_coordinator()
+    clip, prev, statuses, _ = await run_final(coord, "原始文字")
+    check("回退-异常→用原文", clip == "原始文字", f"实际={clip!r}")
+    check("回退-异常→无（已润色）",
+          not any("（已润色）" in s for s in statuses))
+
+
+async def case_asr_response():
+    """ASR 响应解析层：含 utterances 的响应触发 on_segment"""
+    print("\n[用例] ASR 响应解析层")
+    from voicestick import asr_protocol as proto
+
+    payload = ('{"result":{"text":"明天不对后天","utterances":['
+               '{"text":"明天","definite":false,"start_time":0,"end_time":900},'
+               '{"text":"后天","definite":true,"start_time":900,"end_time":1800}]}}')
+    segs = proto.parse_utterances(payload)
+    check("解析-返回 2 个分句", len(segs) == 2, f"实际={len(segs)}")
+    if len(segs) == 2:
+        check("解析-分句文本", segs[0].text == "明天" and segs[1].text == "后天")
+        check("解析-definite 标记", segs[0].definite is False and segs[1].definite is True)
+        check("解析-起止时间", segs[1].start_time == 900 and segs[1].end_time == 1800)
+
+    # 非 JSON / 无 utterances → 空列表且不抛异常
+    check("解析-非 JSON 返回空", proto.parse_utterances("not json") == [])
+    check("解析-空串返回空", proto.parse_utterances("") == [])
+    check("解析-无 utterances 返回空",
+          proto.parse_utterances('{"result":{"text":"x"}}') == [])
+
+    # 经 AsrClient._handle_event 触发 on_segment
+    from voicestick.asr_client import AsrClient
+    client = AsrClient.__new__(AsrClient)
+    client.on_partial = None
+    client.on_final = None
+    client.on_segment = None
+    client.on_error = None
+    got = []
+    finals = []
+    client.on_segment = lambda segs: got.append(segs)
+    client.on_final = lambda t: finals.append(t)
+    ev = proto.AsrEventResponse(event_id=proto.EVENT_ASR_RESPONSE,
+                                payload_text=payload)
+    client._handle_event(ev)
+    check("解析-on_segment 被触发", len(got) == 1, f"实际={len(got)}")
+    check("解析-on_final 仍收到完整文本",
+          finals and finals[0] == "明天不对后天", f"实际={finals}")
+
+
+async def case_segments():
+    """分句路径：on_segment 触发、_last_segments 填充、user 消息含分句块"""
+    print("\n[用例] 分句路径")
+    captured = patch_llm_http(lambda payload: FakeResp(content="后天下午三点与客户开会。"))
+    coord, ble, asr = make_coordinator()
+
+    segs = [AsrSegment(text="明天", definite=False, start_time=0, end_time=900),
+            AsrSegment(text="后天", definite=True, start_time=900, end_time=1800)]
+    coord._on_asr_segment(segs)
+    check("分句-_last_segments 已填充", coord._last_segments == segs)
+
+    await run_final(coord, "原始文字")
+
+    payload = captured.get("last_payload")
+    check("分句-已捕获请求体", payload is not None)
+    if payload:
+        user_msg = payload["messages"][1]["content"]
+        check("分句-user 消息含分句块", "分句序列" in user_msg, f"msg={user_msg!r}")
+        check("分句-分句文本在消息里", "后天" in user_msg)
+        check("分句-定稿标记存在", "定稿" in user_msg)
+        check("分句-temperature=0.3", payload.get("temperature") == 0.3,
+              f"实际={payload.get('temperature')}")
+        check("分句-max_tokens=2048", payload.get("max_tokens") == 2048,
+              f"实际={payload.get('max_tokens')}")
+
+    # 无分句时成稿不中断，且 user 消息等于原文
+    captured2 = patch_llm_http(lambda payload: FakeResp(content="成稿"))
+    coord2, ble2, asr2 = make_coordinator()
+    clip, prev, statuses, _ = await run_final(coord2, "原始文字")
+    check("分句-缺失时成稿不中断", clip == "成稿", f"实际={clip!r}")
+    payload2 = captured2.get("last_payload")
+    if payload2:
+        check("分句-缺失时 user 消息等于原文",
+              payload2["messages"][1]["content"] == "原始文字",
+              f"msg={payload2['messages'][1]['content']!r}")
+
+
+async def case_truncation():
+    """截断防护：成稿明显短于原文且标点未闭合 → 回退"""
+    print("\n[用例] 截断防护")
+    patch_llm_http(lambda payload: FakeResp(content="后天下午三点与客户"))
+    coord, ble, asr = make_coordinator()
+    long_text = ("这是一段相当长的原始识别文字，包含很多内容用来触发截断检测逻辑，"
+                 "让长度明显超过成稿的两倍，" * 2)
+    clip, prev, statuses, _ = await run_final(coord, long_text)
+    check("截断-短且未闭合→回退原文", clip == long_text, f"实际={clip!r}")
+    check("截断-无（已润色）", not any("（已润色）" in s for s in statuses))
+
+    # 成稿虽短但标点闭合 → 不应回退
+    patch_llm_http(lambda payload: FakeResp(content="短句。"))
+    coord2, ble2, asr2 = make_coordinator()
+    long_text2 = ("这是一段相当长的原始识别文字，包含很多内容用来触发截断检测逻辑，"
+                  "让长度明显超过成稿的两倍，" * 2)
+    clip2, prev2, statuses2, _ = await run_final(coord2, long_text2)
+    check("截断-短但标点闭合→采用成稿", clip2 == "短句。", f"实际={clip2!r}")
+
+
+async def case_llm_defaults():
+    """LLM 客户端默认行为不变：temperature=0、不带 max_tokens"""
+    print("\n[用例] LLM 客户端默认行为")
+    captured = patch_llm_http(lambda payload: FakeResp(content="x"))
+    client = LLMTranslationClient("k", "https://example.invalid/v1")
+    await client.complete("sys", "hello")
+    payload = captured.get("last_payload")
+    check("默认-temperature=0", payload.get("temperature") == 0,
+          f"实际={payload.get('temperature')}")
+    check("默认-不带 max_tokens", "max_tokens" not in payload)
+
+
+async def case_status_marker():
+    """状态标记不影响悬浮球的配色与 busy 判定"""
+    print("\n[用例] 状态标记与悬浮球逻辑")
+    # floatball 依赖 PyQt5，此处直接验证其 busy 判定所依据的关键词集合
+    import re
+    src_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "voicestick", "ui", "floatball.py")
+    with open(src_path, encoding="utf-8") as f:
+        src = f.read()
+    check("floatball-已排除（已润色）标记",
+          'replace("（已润色）", "")' in src)
+    check("app-已复制判定改用 startswith",
+          'status.startswith("已复制")' in open(
+              os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "voicestick", "app.py"), encoding="utf-8").read())
+
+
+async def main():
+    await case_success()
+    await case_fallbacks()
+    await case_asr_response()
+    await case_segments()
+    await case_truncation()
+    await case_llm_defaults()
+    await case_status_marker()
+
+    print(f"\n{'=' * 46}")
+    print(f"通过 {len(PASSED)} 项，失败 {len(FAILED)} 项")
+    if FAILED:
+        print("\n失败明细：")
+        for name, detail in FAILED:
+            print(f"  - {name}  {detail}")
+        sys.exit(1)
+    print("全部通过 ✓")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
