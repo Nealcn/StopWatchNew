@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <chrono>
 #include <mutex>
+#include <atomic>
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -138,7 +139,8 @@ public:
 
 private:
     AudioCodec* codec_ = nullptr;
-    bool voice_input_active_ = false;
+    // 语音输入模式标志：esp_timer 任务读（电源检查）、主任务/按键任务写 → 用原子
+    std::atomic<bool> voice_input_active_{false};
     AudioServiceCallbacks callbacks_;
     std::unique_ptr<AudioProcessor> audio_processor_;
     std::unique_ptr<WakeWord> wake_word_;

@@ -141,6 +141,15 @@ public:
     void PlaySound(const std::string_view& sound);
     AudioService& GetAudioService() { return audio_service_; }
 
+    /**
+     * 语音输入模式（VoiceCube）：麦克风归桌面端 ASR。
+     *
+     * 该模式下小智链路「只收不发」——连接保持（服务端推送 / MCP 调用照常下行），
+     * 但麦克风音频绝不上行、也不触发小智对话（Listening 态被禁止进入）。
+     */
+    void SetVoiceInputMode(bool active);
+    bool IsVoiceInputMode() const { return voice_input_mode_.load(); }
+
     // 常在线 / 充电不降亮 开关（写 NVS "watch_net"，键名 ≤15 字符）
     bool IsAlwaysOnline() const { return net_always_online_; }
     void SetAlwaysOnline(bool on);
@@ -182,6 +191,8 @@ private:
     bool has_server_time_ = false;
     bool aborted_ = false;
     std::atomic<bool> tts_start_pending_{false};  // tts start 与音频帧的竞态放行窗口（A2）
+    std::atomic<bool> voice_input_mode_{false};  // 语音输入模式：小智链路只收不发
+    uint32_t dropped_audio_packets_ = 0;  // 语音输入模式丢弃的上行音频包计数（诊断用）
     bool assets_version_checked_ = false;
     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
     int clock_ticks_ = 0;

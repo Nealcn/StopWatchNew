@@ -39,7 +39,8 @@ public:
         // 1) mic 独占：停掉 xiaozhi 侧输入（AudioInputTask 阻塞在事件组）
         app.GetAudioService().EnableVoiceProcessing(false);
         app.GetAudioService().EnableWakeWordDetection(false);
-        app.GetAudioService().SetVoiceInputActive(true);
+        // 语音输入模式：小智链路只收不发（连接保持，麦克风音频不上行、不触发对话）
+        app.SetVoiceInputMode(true);
 
         // 2) 启动 BLE 语音服务
         framework::BleVoice::get().setControlCallback([this](const std::string& json) { OnControl(json); });
@@ -70,7 +71,8 @@ public:
         framework::BleVoice::get().stopAdvertising();
         framework::BleVoice::get().setControlCallback(nullptr);
         auto& app = Application::GetInstance();
-        app.GetAudioService().SetVoiceInputActive(false);
+        // 退出语音输入模式：解除小智链路的「只收不发」限制（顺带清 mic 独占标记）
+        app.SetVoiceInputMode(false);
         // 恢复 xiaozhi 音频管线（唤醒词由状态机/按键路径恢复）
         if (app.GetDeviceState() == kDeviceStateIdle) {
             app.GetAudioService().EnableWakeWordDetection(true);

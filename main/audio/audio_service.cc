@@ -599,6 +599,13 @@ void AudioService::EnableWakeWordDetection(bool enable) {
     }
 
     ESP_LOGD(TAG, "%s wake word detection", enable ? "Enabling" : "Disabling");
+    // 语音输入模式：唤醒词 AFE 会和 VoiceCube 录音任务抢同一个 codec
+    // （esp_codec_dev_read 同一个 dev），麦克风样本被劈成两半 → 录出来是半速音频。
+    // 语音输入期间一律不允许开唤醒词。
+    if (enable && voice_input_active_.load()) {
+        ESP_LOGI(TAG, "wake word suppressed: voice input mode active");
+        return;
+    }
     if (enable) {
         if (!wake_word_initialized_) {
             if (!wake_word_->Initialize(codec_, models_list_)) {
@@ -625,6 +632,12 @@ void AudioService::EnableWakeWordDetection(bool enable) {
 
 void AudioService::EnableVoiceProcessing(bool enable) {
     ESP_LOGD(TAG, "%s voice processing", enable ? "Enabling" : "Disabling");
+    // 语音输入模式：AFE 会和 VoiceCube 录音任务抢 codec，且 AFE 输出就是上行小智的音频。
+    // 语音输入期间一律不允许开语音处理（双保险：Listening 态已在 Application 层拦住）。
+    if (enable && voice_input_active_.load()) {
+        ESP_LOGI(TAG, "voice processing suppressed: voice input mode active");
+        return;
+    }
     if (enable) {
         if (!audio_processor_initialized_) {
             audio_processor_->Initialize(codec_, OPUS_FRAME_DURATION_MS, models_list_);
@@ -727,12 +740,12 @@ void AudioService::ResetDecoder() {
 }
 
 void AudioService::SetVoiceInputActive(bool active) {
-    voice_input_active_ = active;
+    voice_input_active_.store(active);
 }
 
 void AudioService::CheckAndUpdateAudioPowerState() {
     // 语音输入模式期间保持麦克风供电（由语音输入任务独占读取）
-    if (voice_input_active_) {
+    if (voice_input_active_.load()) {
         return;
     }
     auto now = std::chrono::steady_clock::now();

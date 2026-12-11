@@ -56,7 +56,30 @@ Application::~Application() {
 }
 
 bool Application::SetDeviceState(DeviceState state) {
+    // 语音输入模式：麦克风归桌面端 ASR，禁止进入聆听态。
+    // Listening 态是唯一会 EnableVoiceProcessing(true)（开麦 + AFE 吃 mic）
+    // 并 SendStartListening（告诉服务端「我在听」）的地方 —— 在这里收口，
+    // 可同时堵死「唤醒词触发」和「tts stop 回 Listening」两条上行路径。
+    if (state == kDeviceStateListening && voice_input_mode_.load()) {
+        ESP_LOGI(TAG, "listening blocked: voice input mode active");
+        return false;
+    }
     return state_machine_.TransitionTo(state);
+}
+
+void Application::SetVoiceInputMode(bool active) {
+    if (active && GetDeviceState() == kDeviceStateListening) {
+        // 之前还停在小智聆听里（正常路径是先回 Idle，但兜底一下）：
+        // 告诉服务端「不听了」，否则它会一直等着收音频。
+        if (protocol_) {
+            protocol_->SendStopListening();
+        }
+        SetDeviceState(kDeviceStateIdle);
+    }
+    voice_input_mode_.store(active);
+    // 复用已有的麦克风供电逻辑（语音输入期间保持 mic 上电）
+    audio_service_.SetVoiceInputActive(active);
+    ESP_LOGI(TAG, "voice input mode -> %d", (int)active);
 }
 
 void Application::Initialize() {
@@ -262,9 +285,21 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_SEND_AUDIO) {
             while (auto packet = audio_service_.PopPacketFromSendQueue()) {
+                // 语音输入模式：小智链路只收不发 —— 麦克风音频一律丢弃，绝不上行。
+                // 正常情况下 EnableVoiceProcessing(false) 已经断掉源头，这里是兜底
+                // （切模式瞬间队列里可能还有残留包）。
+                if (voice_input_mode_.load()) {
+                    dropped_audio_packets_++;
+                    continue;
+                }
                 if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
                     break;
                 }
+            }
+            if (dropped_audio_packets_ > 0) {
+                ESP_LOGI(TAG, "voice input mode: dropped %u audio packets (not sent)",
+                         (unsigned)dropped_audio_packets_);
+                dropped_audio_packets_ = 0;
             }
         }
 
@@ -671,6 +706,12 @@ void Application::InitializeProtocol() {
                 tts_start_pending_.store(false);  // 防悬挂
                 Schedule([this]() {
                     if (GetDeviceState() == kDeviceStateSpeaking) {
+                        // 语音输入模式：Listening 被 SetDeviceState 拦截，回 Idle。
+                        // 否则会卡在 Speaking，且一旦被放行就会打开麦克风上行。
+                        if (voice_input_mode_.load()) {
+                            SetDeviceState(kDeviceStateIdle);
+                            return;
+                        }
                         if (listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateListening);
                             // 手动对话: 播完后聆听 20 秒，超时自动回待命
@@ -943,6 +984,12 @@ void Application::HandleStartListeningEvent() {
     // StartListeningAuto 使用 AutoStop/Realtime，由 VAD 自动结束）
     const ListeningMode mode = requested_listening_mode_;
 
+    // 语音输入模式：麦克风归桌面端 ASR，不开小智聆听
+    if (IsVoiceInputMode()) {
+        ESP_LOGI(TAG, "Start listening ignored: voice input mode active");
+        return;
+    }
+
     // 用户开始说话/按按钮时，重置聆听超时
     listening_start_time_ = 0;
     
@@ -992,6 +1039,12 @@ void Application::HandleStopListeningEvent() {
 }
 
 void Application::HandleWakeWordDetectedEvent() {
+    // 语音输入模式：麦克风归桌面端 ASR，不触发小智对话。
+    // （语音输入页 launcher 是藏的，下面的 launcher 判断拦不住，必须单独判）
+    if (IsVoiceInputMode()) {
+        ESP_LOGI(TAG, "Wake word ignored: voice input mode active");
+        return;
+    }
     // 主页面显示时忽略唤醒词（仅对话界面有效）
     if (Board::GetInstance().IsLauncherVisible()) {
         ESP_LOGI(TAG, "Wake word ignored: launcher is visible");
@@ -1046,6 +1099,12 @@ void Application::HandleWakeWordDetectedEvent() {
 void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
     // Check state again in case it was changed during scheduling
     if (GetDeviceState() != kDeviceStateConnecting) {
+        return;
+    }
+    // 语音输入模式：这里会发 listen start + 唤醒词音频（上行）→ 必须挡住
+    if (IsVoiceInputMode()) {
+        ESP_LOGI(TAG, "ContinueWakeWordInvoke ignored: voice input mode active");
+        SetDeviceState(kDeviceStateIdle);
         return;
     }
 
@@ -1105,7 +1164,10 @@ void Application::HandleStateChangedEvent() {
             display->SetEmotion("neutral"); // Then set emotion (wechat mode checks child count)
             audio_service_.EnableVoiceProcessing(false);
             // 主页面显示时不启唤醒词（由主页面按键/组合键管理开关）
-            if (!Board::GetInstance().IsLauncherVisible()) {
+            // 语音输入模式也不启：语音输入页把 launcher 藏了，上面的条件会成立，
+            // 而 EnsureAlwaysOnline 每 30 秒就走一遍 Idle→Connecting→Idle，
+            // 结果是唤醒词在语音输入页里必然复活 → 误触发 → 麦克风上行小智。
+            if (!Board::GetInstance().IsLauncherVisible() && !IsVoiceInputMode()) {
                 audio_service_.EnableWakeWordDetection(true);
             }
             break;
@@ -1266,6 +1328,11 @@ void Application::SendUserText(const std::string& text) {
 
 void Application::WakeWordInvoke(const std::string& wake_word) {
     ESP_LOGI(TAG, "WakeWordInvoke: state=%d, protocol=%p", (int)GetDeviceState(), (void*)protocol_.get());
+    // 语音输入模式：只收不发 —— 不把任何文本/音频上行小智
+    if (IsVoiceInputMode()) {
+        ESP_LOGI(TAG, "WakeWordInvoke ignored: voice input mode active");
+        return;
+    }
     if (!protocol_) {
         return;
     }
