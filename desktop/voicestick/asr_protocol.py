@@ -38,6 +38,22 @@ class AsrResponse:
     is_final: bool = False
     text: str = ""
     upgrade_url: Optional[str] = None
+    raw: str = ""      # 原始 JSON body，供解析 utterances 分句用
+
+
+@dataclass
+class AsrSegment:
+    """ASR 分句（utterances）— 定稿/未定 + 起止时间
+
+    定义在协议层而非 client 层：parse_utterances() 需要构造它，
+    而 asr_client 又依赖本模块，定义在此可避免循环 import。
+    """
+    text: str
+    is_final: bool = False
+    segment_index: int = 0
+    definite: bool = False      # 服务端标记该句是否定稿
+    start_time: int = 0         # 毫秒
+    end_time: int = 0           # 毫秒
 
 
 @dataclass
@@ -80,7 +96,7 @@ def make_start_connection() -> bytes:
             "enable_nonstream": True,
             "enable_ddc": True,
             "resource_id": "volc.seedasr.sauc.duration",
-            "show_utterances": False,
+            "show_utterances": True,
             "result_type": "full",
             "enable_punc": True,
             "enable_itn": True,
@@ -107,7 +123,7 @@ def make_start_session(session_id: str, hotwords: list[str] = None) -> bytes:
         "request": {
             "model_name": "bigmodel",
             "enable_nonstream": True,
-            "show_utterances": False,
+            "show_utterances": True,
             "result_type": "full",
             "enable_ddc": True,
             "resource_id": "volc.seedasr.sauc.duration",
@@ -167,9 +183,10 @@ def parse_response(data: bytes) -> Optional[AsrResponse]:
         if len(data) < offset + payload_size:
             return None
         body = data[offset:offset + payload_size].decode("utf-8", errors="replace")
-        # 提取 text 字段
-        text = _json_extract(body, "text")
-        return AsrResponse(is_error=False, is_final=(flags == 0x03), text=text or body)
+        # 提取 text 字段（JSON 解析优先，避免取到分句而非定稿）
+        text = parse_final_text(body)
+        return AsrResponse(is_error=False, is_final=(flags == 0x03),
+                           text=text or body, raw=body)
 
     if message_type == MESSAGE_ERROR:
         if len(data) < offset + 8:
@@ -233,3 +250,82 @@ def _json_extract(text: str, key: str) -> str:
     if m:
         return m.group(1).replace("\\n", "\n").replace("\\t", "\t").replace("\\\"", "\"")
     return ""
+
+
+def parse_final_text(payload_text: str) -> str:
+    """解析 ASR 最终响应里的完整文本。
+
+    不能用 _json_extract() 的正则取"第一个 text" —— 开启 show_utterances 后，
+    一个响应里有多个 text 字段（每个分句一个 + 最终结果一个），正则会取到
+    第一个分句而非完整文本。这里用真正的 JSON 解析定位 result.text，
+    解析失败再退回正则。
+
+    解析失败返回空串，绝不抛异常（协议解析路径）。
+    """
+    if not payload_text:
+        return ""
+    try:
+        data = json.loads(payload_text)
+    except (ValueError, TypeError):
+        return _json_extract(payload_text, "text")
+    if not isinstance(data, dict):
+        return _json_extract(payload_text, "text")
+    result = data.get("result")
+    if not isinstance(result, dict):
+        result = data
+    text = result.get("text")
+    if isinstance(text, str) and text:
+        return text
+    return _json_extract(payload_text, "text")
+
+
+def parse_utterances(payload_text: str) -> list:
+    """解析 ASR 最终响应里的分句序列（utterances）。
+
+    每项取 text / definite / start_time / end_time。
+    **解析失败一律返回空列表，绝不抛异常** —— 这是协议解析路径，
+    异常会打断整个 recv 循环，比拿不到分句严重得多。
+    """
+    if not payload_text:
+        return []
+    try:
+        data = json.loads(payload_text)
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    # 火山把分句放在 result.utterances；个别响应直接放在顶层
+    result = data.get("result")
+    if not isinstance(result, dict):
+        result = data
+    raw = result.get("utterances")
+    if not isinstance(raw, list):
+        return []
+
+    segments = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            continue
+        text = item.get("text")
+        if not isinstance(text, str):
+            text = ""
+        definite = bool(item.get("definite", False))
+        start = _as_int(item.get("start_time", 0))
+        end = _as_int(item.get("end_time", 0))
+        segments.append(AsrSegment(
+            text=text,
+            is_final=definite,
+            segment_index=index,
+            definite=definite,
+            start_time=start,
+            end_time=end,
+        ))
+    return segments
+
+
+def _as_int(value) -> int:
+    """宽松转 int：服务端可能给字符串/浮点/None"""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0

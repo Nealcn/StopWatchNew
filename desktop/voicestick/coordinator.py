@@ -7,7 +7,8 @@ from .protocol import StateEvent, AudioFrame, ui_state_payload
 from .ble import BleClient
 from .asr_client import AsrClient
 
-from .llm_translation_client import LLMTranslationClient
+from .llm_translation_client import LLMTranslationClient, LLMTranslationResult
+from .config import DEFAULT_AUTO_POLISH_PROMPT
 
 logger = logging.getLogger(__name__)
 
@@ -30,14 +31,16 @@ class Coordinator:
         self.on_device_disconnected: Optional[callable] = None
         self.on_session_cancelled: Optional[callable] = None
 
-        # LLM 翻译 + 润色
+        # LLM 客户端（翻译 + 成稿共用）
         self._translator = LLMTranslationClient()
-        self._translation_enabled = False
-        self._polish_enabled = False
-        self._polish_prompt = ""
-        self._polish_before_translate = True
         self._stream_finished = False
         self._session_ready = asyncio.Event()
+
+        # 成稿：识别完成后自动整理，失败静默回退原文
+        self._auto_polish_enabled = True
+        self._auto_polish_prompt = DEFAULT_AUTO_POLISH_PROMPT
+        self._auto_polish_timeout = 8.0
+        self._last_segments = []
 
         # 配置
         self.paste_on_final = True
@@ -56,6 +59,7 @@ class Coordinator:
         # 注册 ASR 回调
         self._asr.on_partial = self._on_asr_partial
         self._asr.on_final = lambda t: asyncio.create_task(self._on_asr_final(t))
+        self._asr.on_segment = self._on_asr_segment
         self._asr.on_error = self._on_asr_error
 
     async def start(self):
@@ -86,11 +90,11 @@ class Coordinator:
         self._translation_enabled = enabled
         self._translator.update_config(api_key, base_url, model, target_language)
 
-    def configure_polish(self, enabled: bool, prompt: str, before_translate: bool):
-        """配置 LLM 润色"""
-        self._polish_enabled = enabled
-        self._polish_prompt = prompt
-        self._polish_before_translate = before_translate
+    def set_auto_polish(self, enabled: bool, prompt: str, timeout: float):
+        """配置成稿（app.py 在设置变更时也会调用，实现热生效）"""
+        self._auto_polish_enabled = enabled
+        self._auto_polish_prompt = prompt
+        self._auto_polish_timeout = timeout
 
     async def shutdown(self):
         await self._asr.stop()
@@ -245,6 +249,77 @@ class Coordinator:
         if self.on_partial_text:
             self.on_partial_text(text)
 
+    def _on_asr_segment(self, segments):
+        """ASR 分句序列 — 供成稿提示词识别用户中途改口"""
+        self._last_segments = segments or []
+
+    async def polish_text(self, text: str) -> LLMTranslationResult:
+        """手动「成稿」按钮入口 —— 与自动成稿走同一套参数和提示词。
+
+        这样手动补救得到的结果才和自动成稿等价（含分句、温度、截断防护）。
+        """
+        return await self._translator.polish_final(
+            text, self._auto_polish_prompt, self._last_segments)
+
+    async def _auto_polish_text(self, text: str, segments: list):
+        """自动成稿：成功返回 (成稿, True)，任何失败都返回 (原文, False)。
+
+        失败一律静默：只写 logger.warning，不弹窗、不打断识别流程 ——
+        语音输入是高频操作，任何打扰都会变成噪音。
+
+        segments 由调用方传入（而不是直接读 self._last_segments）：
+        _on_asr_final 会先把分句取走并清空，避免 8 秒成稿窗口内用户再次录音
+        时新分句覆盖旧分句，导致旧请求用错上下文。
+        """
+        if not self._auto_polish_enabled:
+            return text, False
+        if not self._translator.is_configured:
+            logger.debug("自动成稿跳过：LLM 未配置")
+            return text, False
+
+        # 内层 HTTP 超时始终略小于外层总超时，让「HTTP 超时」先触发，
+        # 否则用户把超时设成 >6s 时，内层硬编码的 6s 会静默封顶配置值
+        http_timeout = max(1.0, self._auto_polish_timeout - 2.0)
+        try:
+            result = await asyncio.wait_for(
+                self._translator.polish_final(
+                    text, self._auto_polish_prompt, segments,
+                    timeout=http_timeout),
+                timeout=self._auto_polish_timeout,
+            )
+        except asyncio.TimeoutError:
+            logger.warning("自动成稿超时（%.1fs），回退到原始文字",
+                           self._auto_polish_timeout)
+            return text, False
+        except Exception as e:
+            logger.warning("自动成稿异常，回退到原始文字: %s", e)
+            return text, False
+
+        if result.error:
+            logger.warning("自动成稿失败，回退到原始文字: %s", result.error)
+            return text, False
+        polished = (result.text or "").strip()
+        if not polished:
+            logger.warning("自动成稿返回空内容，回退到原始文字")
+            return text, False
+        if self._looks_truncated(polished, text):
+            logger.warning("自动成稿疑似被截断，回退到原始文字")
+            return text, False
+        return polished, True
+
+    @staticmethod
+    def _looks_truncated(polished: str, original: str) -> bool:
+        """成稿是否疑似被 max_tokens 截断。
+
+        截断产生的半截成稿比原文更糟。两个信号同时出现才判定：
+        明显短于原文（不到一半），且结尾没有句末标点。
+        """
+        if not original:
+            return False
+        if len(polished) * 2 >= len(original):
+            return False
+        return polished[-1] not in "。！？!?"
+
     async def _on_asr_final(self, text: str):
         """最终 ASR 结果（协程）"""
         # 跳过无实际文本的结果（录音过短或噪音）
@@ -254,23 +329,31 @@ class Coordinator:
 
         logger.debug("ASR 最终结果: %s", text)
 
-        if self.on_final_text:
-            self.on_final_text(text)
-
         if not text.strip():
             self._set_status("就绪")
             return
 
-        content = text
+        # 取走本轮分句并立即清空 —— 否则下一轮录音若服务端没返回分句，
+        # 上一轮的分句会残留在 _last_segments 里污染本轮成稿
+        segments = self._last_segments
+        self._last_segments = []
 
         # 通知固件：有结果了（pending confirmation）
+        # 放在成稿之前 —— 成稿最长可能等 8 秒，先让设备端反馈状态
         await self._ble.send_ui_state("pending_confirmation")
+
+        # 自动成稿：成功用成稿，失败静默回退原文
+        content, polished = await self._auto_polish_text(text, segments)
+
+        # UI 预览（成稿或原文）
+        if self.on_final_text:
+            self.on_final_text(content)
 
         # 自动复制到剪贴板（用户手动 Ctrl+V 粘贴）
         if self.paste_on_final:
             if self.clipboard_callback:
                 self.clipboard_callback(content)
-                self._set_status("已复制")
+                self._set_status("已复制（已润色）" if polished else "已复制")
             else:
                 self._set_status("复制失败")
         else:

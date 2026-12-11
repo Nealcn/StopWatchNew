@@ -3,7 +3,6 @@ import asyncio
 import logging
 import uuid
 from typing import Optional, Callable
-from dataclasses import dataclass
 
 import aiohttp
 from aiohttp import WSMsgType
@@ -14,11 +13,8 @@ from .ogg_opus_muxer import OggOpusMuxer
 logger = logging.getLogger(__name__)
 
 
-@dataclass
-class AsrSegment:
-    text: str
-    is_final: bool = False
-    segment_index: int = 0
+# AsrSegment 定义在协议层（asr_protocol），此处 re-export 保持既有 import 路径可用
+AsrSegment = proto.AsrSegment
 
 
 class AsrClient:
@@ -40,7 +36,7 @@ class AsrClient:
 
         self.on_partial: Optional[Callable[[str], None]] = None
         self.on_final: Optional[Callable[[str], None]] = None
-        self.on_segment: Optional[Callable[[AsrSegment], None]] = None
+        self.on_segment: Optional[Callable[[list], None]] = None
         self.on_error: Optional[Callable[[str], None]] = None
 
     async def start(self) -> bool:
@@ -185,8 +181,10 @@ class AsrClient:
         # 先尝试事件响应格式
         ev = proto.parse_event_response(data)
         if ev:
+            # payload 截断到 600 字符 —— 分句信息在 result.utterances 里，
+            # 截太短会看不到（排查「成稿没处理改口」时需要）
             logger.debug("  → 事件 id=%d 名称=%s payload=%s",
-                         ev.event_id, ev.event_name, ev.payload_text[:200] if ev.payload_text else "(空)")
+                         ev.event_id, ev.event_name, ev.payload_text[:600] if ev.payload_text else "(空)")
             self._handle_event(ev)
             return
 
@@ -207,7 +205,13 @@ class AsrClient:
             if text and self.on_partial:
                 self.on_partial(text)
         elif ev.event_id == proto.EVENT_ASR_RESPONSE:
-            text = proto._json_extract(ev.payload_text, "text") or ev.payload_text
+            # 用 JSON 解析取完整文本（开了 show_utterances 后响应里有多个 text 字段，
+            # 正则取"第一个"会拿到分句而非定稿）
+            text = proto.parse_final_text(ev.payload_text) or ev.payload_text
+            # 分句信息（utterances）—— 成稿时用来识别用户中途改口
+            segments = proto.parse_utterances(ev.payload_text)
+            if segments and self.on_segment:
+                self.on_segment(segments)
             if text and self.on_final:
                 self.on_final(text)
         elif ev.event_id == proto.EVENT_SESSION_STARTED:
@@ -241,6 +245,12 @@ class AsrClient:
             return
         if resp.is_final:
             logger.debug("ASR 最终结果: %s", resp.text[:200])
+            # 通用响应格式同样要解析分句 —— 之前这条路径完全没解析，
+            # 导致走 MESSAGE_RESPONSE 格式时成稿永远拿不到改口信息
+            if resp.raw:
+                segments = proto.parse_utterances(resp.raw)
+                if segments and self.on_segment:
+                    self.on_segment(segments)
             if resp.text and self.on_final:
                 self.on_final(resp.text)
         else:

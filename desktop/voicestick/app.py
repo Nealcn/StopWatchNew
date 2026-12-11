@@ -77,6 +77,9 @@ class VoiceStickApp:
             polish_cb=self._polish_text,
             translate_cb=self._translate_text,
         )
+        # 「成稿」按钮与自动成稿共用同一个开关：关掉 LLM 成稿就一并隐藏按钮
+        self._floatball.set_polish_enabled(self._config.enable_auto_polish)
+        self._floatball.set_translate_enabled(self._config.enable_translation)
 
         # 状态
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -91,10 +94,11 @@ class VoiceStickApp:
             model=self._config.llm_model,
             target_language=self._config.translation_target,
         )
-        self._coordinator.configure_polish(
-            enabled=self._config.enable_polish,
-            prompt=self._config.polish_prompt,
-            before_translate=(self._config.polish_position == "before_translate"),
+        # 自动成稿（识别完成后自动生成成稿，失败静默回退原文）
+        self._coordinator.set_auto_polish(
+            enabled=self._config.enable_auto_polish,
+            prompt=self._config.auto_polish_prompt,
+            timeout=self._config.auto_polish_timeout,
         )
         # 注意：on_status 已在上面接入 _main_bridge.status_signal（勿再直接赋值 _on_status）
         self._coordinator.on_partial_text = self._on_partial_text
@@ -158,6 +162,12 @@ class VoiceStickApp:
             if self._loop_thread:
                 self._loop_thread.join(timeout=3)
             self._loop.close()
+        # 退出时恢复暂存的旧剪贴板内容
+        try:
+            from .input_injector import restore_clipboard
+            restore_clipboard()
+        except Exception:
+            logger.debug("恢复剪贴板失败", exc_info=True)
 
     # ---- 系统托盘 ----
 
@@ -297,11 +307,15 @@ class VoiceStickApp:
                 model=self._config.llm_model,
                 target_language=self._config.translation_target,
             )
-            self._coordinator.configure_polish(
-                enabled=self._config.enable_polish,
-                prompt=self._config.polish_prompt,
-                before_translate=(self._config.polish_position == "before_translate"),
+            # 成稿设置热生效（无需重启，下一次识别即生效）
+            self._coordinator.set_auto_polish(
+                enabled=self._config.enable_auto_polish,
+                prompt=self._config.auto_polish_prompt,
+                timeout=self._config.auto_polish_timeout,
             )
+            # 按钮显隐：「成稿」与自动成稿共用同一个开关
+            self._floatball.set_polish_enabled(self._config.enable_auto_polish)
+            self._floatball.set_translate_enabled(self._config.enable_translation)
 
     def _show_about(self):
         QMessageBox.about(
@@ -324,7 +338,8 @@ class VoiceStickApp:
         self._tray.setToolTip(f"Voice Cube — {status}")
         self._floatball.set_status(status)
         # "已复制" 状态 1 秒后自动恢复 "就绪"（替代 coordinator 中阻塞的 asyncio.sleep）
-        if status == "已复制":
+        # 带「（已润色）」后缀的变体同样适用 —— 用 startswith 而非等值比较
+        if status.startswith("已复制"):
             QTimer.singleShot(1000, lambda: self._on_status("就绪"))
 
     def _on_partial_text(self, text: str):
@@ -372,19 +387,22 @@ class VoiceStickApp:
         self._floatball.set_connected(False)
 
     def _polish_text(self, text: str):
-        """同步包装：调用 LLM 润色（通过后台事件循环）"""
+        """同步包装：手动「成稿」按钮（通过后台事件循环）
+
+        走 Coordinator.polish_text —— 与自动成稿同一套提示词/参数/分句，
+        这样自动成稿失败后手动补救才拿得到等价结果。
+        """
         import asyncio
         from .llm_translation_client import LLMTranslationResult
         if not self._coordinator._translator.is_configured:
             return LLMTranslationResult("", error="LLM 未配置（设置中填写 API Key）")
-        prompt = self._config.polish_prompt
         fut = asyncio.run_coroutine_threadsafe(
-            self._coordinator._translator.polish(text, prompt), self._loop)
+            self._coordinator.polish_text(text), self._loop)
         try:
             return fut.result(timeout=15)
         except Exception as e:
-            logger.error("润色调用异常: %s", e)
-            return LLMTranslationResult("", error=f"润色失败: {e}")
+            logger.error("成稿调用异常: %s", e)
+            return LLMTranslationResult("", error=f"成稿失败: {e}")
 
     def _translate_text(self, text: str):
         """同步包装：调用 LLM 翻译（通过后台事件循环）"""

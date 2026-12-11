@@ -8,6 +8,46 @@ import ctypes
 
 logger = logging.getLogger(__name__)
 
+# ============ WinAPI 置顶 ============
+# 注意：ctypes 默认把 Python int 按 32 位传参，HWND 在 64 位下是 64 位指针。
+# HWND_TOPMOST 必须显式转成 wintypes.HWND，否则 SetWindowPos 静默失败（返回 0）。
+_user32 = ctypes.windll.user32
+_user32.GetWindowLongW.argtypes = [ctypes.wintypes.HWND, ctypes.c_int]
+_user32.GetWindowLongW.restype = ctypes.c_long
+_user32.SetWindowPos.argtypes = [
+    ctypes.wintypes.HWND, ctypes.wintypes.HWND,
+    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ctypes.wintypes.UINT,
+]
+_user32.SetWindowPos.restype = ctypes.wintypes.BOOL
+_user32.GetWindow.argtypes = [ctypes.wintypes.HWND, ctypes.wintypes.UINT]
+_user32.GetWindow.restype = ctypes.wintypes.HWND
+_user32.IsWindowVisible.argtypes = [ctypes.wintypes.HWND]
+_user32.IsWindowVisible.restype = ctypes.wintypes.BOOL
+_user32.GetWindowThreadProcessId.argtypes = [
+    ctypes.wintypes.HWND, ctypes.POINTER(ctypes.wintypes.DWORD)]
+_user32.GetWindowThreadProcessId.restype = ctypes.wintypes.DWORD
+_user32.GetWindowRect.argtypes = [
+    ctypes.wintypes.HWND, ctypes.POINTER(ctypes.wintypes.RECT)]
+_user32.GetWindowRect.restype = ctypes.wintypes.BOOL
+
+GWL_EXSTYLE = -20
+WS_EX_TOPMOST = 0x00000008
+# HWND_TOPMOST 在 64 位下是 (HWND)-1，必须按指针类型传
+HWND_TOPMOST = ctypes.wintypes.HWND(-1)
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOACTIVATE = 0x0010
+SWP_NOOWNERZORDER = 0x0200
+GW_HWNDPREV = 0x0003          # 取 z 序中位于本窗口之上的窗口
+_OWN_PID = ctypes.windll.kernel32.GetCurrentProcessId()
+
+
+def _rects_overlap(a, b):
+    """两个 RECT 是否相交"""
+    return not (a.right <= b.left or b.right <= a.left or
+                a.bottom <= b.top or b.bottom <= a.top)
+
 BALL_R = 20           # 40px diameter
 TEXT_W = 280
 TEXT_H = 100
@@ -74,13 +114,16 @@ class FloatingBallWindow(QWidget):
         # 点击文字区域 → 弹出编辑对话框（悬浮球自身禁止激活，无法直接编辑）
         self._edit.installEventFilter(self)
 
-        # ---- buttons (清除/复制/整理/翻译/保存) ----
+        # ---- buttons (清除/复制/成稿/翻译/保存) ----
+        # 未启用的功能不展示对应按钮（成稿/翻译分别由设置页开关控制）
         self._side_btns = []
-        for label in ("清除", "复制", "润色", "翻译", "保存"):
+        self._btn_by_label = {}
+        for label in ("清除", "复制", "成稿", "翻译", "保存"):
             b = _FuncBtn(label, self)
             b.clicked.connect(lambda checked, lbl=label: self._on_btn(lbl))
             b.hide()
             self._side_btns.append(b)
+            self._btn_by_label[label] = b
 
         self._toast = QLabel("", self)
         self._toast.setStyleSheet(
@@ -101,9 +144,17 @@ class FloatingBallWindow(QWidget):
         self._recover.setSingleShot(True)
         self._recover.timeout.connect(self._recover_reset)
 
+        # 置顶看护：全屏/游戏/其他置顶窗口会偶尔把球挤到下层，周期性检查恢复
+        self._topmost_guard = QTimer(self)
+        self._topmost_guard.timeout.connect(self._force_topmost)
+        self._topmost_guard.start(2000)
+
         # LLM callbacks (set externally by app.py)
         self._polish_cb = None
         self._translate_cb = None
+        # 功能开关（由设置页控制）：关闭时对应按钮不展示
+        self._polish_enabled = True
+        self._translate_enabled = True
 
         self._saved_x = self._saved_y = -1
         self._pos_small()
@@ -150,6 +201,33 @@ class FloatingBallWindow(QWidget):
         self._polish_cb = polish_cb
         self._translate_cb = translate_cb
 
+    def set_polish_enabled(self, enabled: bool):
+        """设置页「自动成稿」开关——关闭后不展示「成稿」按钮"""
+        self._polish_enabled = enabled
+        self._refresh_btns()
+
+    def set_translate_enabled(self, enabled: bool):
+        """设置页「启用 LLM 翻译」——关闭后不展示「翻译」按钮"""
+        self._translate_enabled = enabled
+        self._refresh_btns()
+
+    def _visible_btns(self):
+        """当前应展示的侧边按钮（按功能开关过滤）"""
+        visible = []
+        for label, b in self._btn_by_label.items():
+            if label == "成稿" and not self._polish_enabled:
+                continue
+            if label == "翻译" and not self._translate_enabled:
+                continue
+            visible.append(b)
+        return visible
+
+    def _refresh_btns(self):
+        """开关变化后重排按钮（无文本时不显示任何按钮）"""
+        if not self._has_text:
+            return
+        self._relayout()
+
     def load_pos(self, x, y):
         self._saved_x, self._saved_y = x, y
 
@@ -187,8 +265,10 @@ class FloatingBallWindow(QWidget):
             self._pulse.stop()
             self._main.set_border(None)  # 清除脉冲留下的红边
         # 非空闲状态启动 15s 兜底，空闲状态取消
-        busy = ("录音" in s or "识别" in s or "粘贴" in s or
-                "翻译" in s or "润色" in s)
+        # 「（已润色）」只是成稿标记，不代表正在处理 —— 判定前先摘掉
+        probe = s.replace("（已润色）", "")
+        busy = ("录音" in probe or "识别" in probe or "粘贴" in probe or
+                "翻译" in probe or "润色" in probe)
         if busy:
             self._recover.start(15000)
         else:
@@ -277,6 +357,14 @@ class FloatingBallWindow(QWidget):
         m = SHADOW_R
         bsz = 56  # ball widget size
 
+        # 只展示启用的功能按钮；未启用的显式隐藏
+        btns = self._visible_btns()
+        for b in self._side_btns:
+            if b not in btns:
+                b.hide()
+        n = len(btns)
+        total_w = n * bw + max(n - 1, 0) * 4
+
         if right:
             # 球在右
             bx = m  # text left edge
@@ -289,9 +377,8 @@ class FloatingBallWindow(QWidget):
                 tx, ty = m, m + bh + 4
                 self._edit.setGeometry(tx, ty, TEXT_W, TEXT_H)
                 # 按钮在文字上方
-                total_w = len(self._side_btns) * bw + (len(self._side_btns) - 1) * 4
                 btn_x = tx + (TEXT_W - total_w) // 2
-                for i, b in enumerate(self._side_btns):
+                for i, b in enumerate(btns):
                     b.move(btn_x + i * (bw + 4), m)
                     b.show()
             else:
@@ -302,9 +389,8 @@ class FloatingBallWindow(QWidget):
                 self._main.move(w - m - bsz, m)  # top-right
                 tx, ty = m, m + bsz + GAP
                 self._edit.setGeometry(tx, ty, TEXT_W, TEXT_H)
-                total_w = len(self._side_btns) * bw + (len(self._side_btns) - 1) * 4
                 btn_x = tx + (TEXT_W - total_w) // 2
-                for i, b in enumerate(self._side_btns):
+                for i, b in enumerate(btns):
                     b.move(btn_x + i * (bw + 4), ty + TEXT_H + 4)
                     b.show()
         else:
@@ -317,9 +403,8 @@ class FloatingBallWindow(QWidget):
                 self._main.move(m, h - m - bsz)  # bottom-left
                 tx, ty = m + bsz + 8, m + bh + 4
                 self._edit.setGeometry(tx, ty, TEXT_W, TEXT_H)
-                total_w = len(self._side_btns) * bw + (len(self._side_btns) - 1) * 4
                 btn_x = tx + (TEXT_W - total_w) // 2
-                for i, b in enumerate(self._side_btns):
+                for i, b in enumerate(btns):
                     b.move(btn_x + i * (bw + 4), m)
                     b.show()
             else:
@@ -330,9 +415,8 @@ class FloatingBallWindow(QWidget):
                 self._main.move(m, m)
                 tx, ty = m + bsz + 8, m + bsz + GAP
                 self._edit.setGeometry(tx, ty, TEXT_W, TEXT_H)
-                total_w = len(self._side_btns) * bw + (len(self._side_btns) - 1) * 4
                 btn_x = tx + (TEXT_W - total_w) // 2
-                for i, b in enumerate(self._side_btns):
+                for i, b in enumerate(btns):
                     b.move(btn_x + i * (bw + 4), ty + TEXT_H + 4)
                     b.show()
 
@@ -352,17 +436,71 @@ class FloatingBallWindow(QWidget):
         self.move(x, y)
         self.position_changed.emit()
 
-    # ========== show event: 强制置顶 ==========
+    # ========== 置顶看护 ==========
+
+    def _force_topmost(self):
+        """把窗口提到置顶带最上层。
+
+        两个坑（旧实现踩了全中）：
+
+        1. HWND_TOPMOST 在 64 位下是 (HWND)-1，必须按指针类型传。
+           传裸 int -1 会被 ctypes 截成 32 位，SetWindowPos 直接失败（返回 0），
+           置顶从未真正生效过。
+        2. 只看 WS_EX_TOPMOST 样式位判断"是否置顶"是错的 —— 该位只说明窗口
+           属于置顶带，不说明它在置顶带里的位置。别的置顶窗口（如全屏程序、
+           其它应用的悬浮窗）盖上来时，我们的样式位仍然是 1，但视觉上已经被压住，
+           旧逻辑因此永远不修复。
+
+        现在改成：样式位丢失 → 补上；样式位在但有"别人家的置顶窗口"压在
+        上方且与本窗口相交 → 重新提到最上层。
+        """
+        try:
+            hwnd = ctypes.wintypes.HWND(int(self.winId()))
+            ex = _user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            need = not (ex & WS_EX_TOPMOST)
+            if not need:
+                need = self._covered_by_foreign_topmost(hwnd)
+            if not need:
+                return
+            ok = _user32.SetWindowPos(
+                hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER)
+            if not ok:
+                logger.warning("SetWindowPos(HWND_TOPMOST) 失败")
+        except Exception:
+            logger.exception("强制置顶失败")
+
+    def _covered_by_foreign_topmost(self, hwnd):
+        """本窗口上方是否存在别的进程的可见置顶窗口，且与本窗口相交。
+
+        遍历 z 序中位于本窗口之上的窗口（GW_HWNDPREV 往"更靠上"方向走）：
+          - 自己的进程（托盘菜单、编辑弹窗等）跳过 —— 那是自家 UI，理应在上层
+          - 非置顶窗口跳过 —— 置顶窗口永远压得住普通窗口，压不住我们
+          - 与本窗口不相交（不挡着球）跳过 —— 不打扰用户
+        """
+        my_rect = ctypes.wintypes.RECT()
+        if not _user32.GetWindowRect(hwnd, ctypes.byref(my_rect)):
+            return False
+        above = _user32.GetWindow(hwnd, GW_HWNDPREV)
+        guard = 0
+        while above and guard < 64:
+            guard += 1
+            if _user32.IsWindowVisible(above):
+                pid = ctypes.wintypes.DWORD()
+                _user32.GetWindowThreadProcessId(above, ctypes.byref(pid))
+                if pid.value != _OWN_PID:
+                    ex = _user32.GetWindowLongW(above, GWL_EXSTYLE)
+                    if ex & WS_EX_TOPMOST:
+                        r = ctypes.wintypes.RECT()
+                        if _user32.GetWindowRect(above, ctypes.byref(r)):
+                            if _rects_overlap(my_rect, r):
+                                return True
+            above = _user32.GetWindow(above, GW_HWNDPREV)
+        return False
 
     def showEvent(self, event):
         super().showEvent(event)
-        # 通过 Windows API 强制 HWND_TOPMOST，确保不被其他窗口遮挡
-        try:
-            hwnd = int(self.winId())
-            ctypes.windll.user32.SetWindowPos(
-                hwnd, -1, 0, 0, 0, 0, 0x0002 | 0x0001)  # HWND_TOPMOST, SWP_NOMOVE | SWP_NOSIZE
-        except Exception:
-            pass
+        self._force_topmost()
 
     # ========== events (drag on main ball only) ==========
 
@@ -404,17 +542,22 @@ class FloatingBallWindow(QWidget):
             self.show_toast("已复制")
             return
         # 异步操作通过 QTimer.singleShot 在后台运行
-        if label == "润色":
+        # 未启用的功能按钮本就不展示，这里只做防御性拦截
+        if label == "成稿":
+            if not self._polish_enabled:
+                return
             if self._polish_cb and t:
                 self._edit.setPlainText("整理中…")
-                QTimer.singleShot(50, lambda: self._run_async(self._polish_cb, t))
+                QTimer.singleShot(50, lambda: self._run_async(self._polish_cb, t, "成稿"))
             elif not t:
                 self.show_toast("暂无内容")
             return
         if label == "翻译":
+            if not self._translate_enabled:
+                return
             if self._translate_cb and t:
                 self._edit.setPlainText("翻译中…")
-                QTimer.singleShot(50, lambda: self._run_async(self._translate_cb, t))
+                QTimer.singleShot(50, lambda: self._run_async(self._translate_cb, t, "翻译"))
             elif not t:
                 self.show_toast("暂无内容")
             return
@@ -431,13 +574,22 @@ class FloatingBallWindow(QWidget):
             except Exception as e:
                 self.show_toast(f"保存失败: {e}")
 
-    def _run_async(self, cb, text):
-        """Run callback (now sync) and update text on completion"""
+    def _run_async(self, cb, text, label=""):
+        """Run callback (now sync) and update text on completion
+
+        成功时同时写剪贴板 —— 悬浮球显示和剪贴板必须一致，
+        否则用户看到成稿后的文字、Ctrl+V 却粘到成稿前的旧文本。
+
+        label 为功能名（成稿/翻译），用于完成提示；
+        失败时直接显示后端返回的错误信息。
+        """
         try:
             result = cb(text)
             if result and result.text and not result.error:
                 self._edit.setPlainText(result.text)
-                self.show_toast(result.text[:20] + "…完成")
+                self._text = result.text
+                QApplication.clipboard().setText(result.text)
+                self.show_toast(f"{label}完成" if label else "完成")
             elif result and result.error:
                 self._edit.setPlainText(text)
                 self.show_toast(result.error)
