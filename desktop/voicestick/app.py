@@ -162,6 +162,12 @@ class VoiceStickApp:
             if self._loop_thread:
                 self._loop_thread.join(timeout=3)
             self._loop.close()
+        # 退出时恢复暂存的旧剪贴板内容
+        try:
+            from .input_injector import restore_clipboard
+            restore_clipboard()
+        except Exception:
+            logger.debug("恢复剪贴板失败", exc_info=True)
 
     # ---- 系统托盘 ----
 
