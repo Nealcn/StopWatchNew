@@ -32,11 +32,34 @@ if sys.platform == "win32":
 # 确保能找到 voicestick 包
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QLabel
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QFont
 
 from voicestick.app import VoiceStickApp
+
+
+def _warmup_text_render():
+    """预热 Qt 文本渲染引擎。
+
+    进程内第一次真正渲染文本有一次性初始化开销（约 0.6s，字体/文本布局冷启动）。
+    放在启动阶段付掉，避免第一条识别结果到达时悬浮球界面卡一下。
+    离屏 + 透明，用户看不到。
+    """
+    try:
+        lbl = QLabel("预")
+        lbl.setAttribute(Qt.WA_TransparentForMouseEvents)
+        lbl.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint)
+        lbl.setAttribute(Qt.WA_TranslucentBackground)
+        lbl.setStyleSheet("background: transparent; color: transparent;")
+        lbl.move(-10000, -10000)
+        lbl.show()
+        QApplication.processEvents()
+        lbl.hide()
+        lbl.deleteLater()
+        QApplication.processEvents()
+    except Exception:
+        pass
 
 
 def main():
@@ -62,6 +85,9 @@ def main():
     # 设置中文字体
     font = QFont("Microsoft YaHei", 9)
     app.setFont(font)
+
+    # 启动前预热文本渲染（把一次性冷启动开销留在启动阶段）
+    _warmup_text_render()
 
     # 启动
     vs = VoiceStickApp(app)

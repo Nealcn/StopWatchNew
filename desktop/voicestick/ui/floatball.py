@@ -1,8 +1,9 @@
 """悬浮球交互界面 — 主球 + 复制球 + 对角矩形 + 居中文本编辑框"""
 import logging
-from PyQt5.QtWidgets import QWidget, QLabel, QTextEdit, QApplication, QPushButton, QVBoxLayout, QHBoxLayout, QShortcut
+import threading
+from PyQt5.QtWidgets import QWidget, QLabel, QTextEdit, QApplication, QPushButton
 from PyQt5.QtCore import Qt, QTimer, QPoint, QEvent, pyqtSignal, pyqtSlot, QObject
-from PyQt5.QtGui import QPainter, QColor, QPen, QRadialGradient, QFont, QKeySequence
+from PyQt5.QtGui import QPainter, QColor, QPen, QRadialGradient, QFont, QTextCursor, QCursor
 import ctypes.wintypes
 import ctypes
 
@@ -30,6 +31,10 @@ _user32.GetWindowThreadProcessId.restype = ctypes.wintypes.DWORD
 _user32.GetWindowRect.argtypes = [
     ctypes.wintypes.HWND, ctypes.POINTER(ctypes.wintypes.RECT)]
 _user32.GetWindowRect.restype = ctypes.wintypes.BOOL
+_user32.GetForegroundWindow.argtypes = []
+_user32.GetForegroundWindow.restype = ctypes.wintypes.HWND
+_user32.SetForegroundWindow.argtypes = [ctypes.wintypes.HWND]
+_user32.SetForegroundWindow.restype = ctypes.wintypes.BOOL
 
 GWL_EXSTYLE = -20
 WS_EX_TOPMOST = 0x00000008
@@ -54,6 +59,7 @@ TEXT_H = 100
 GAP = 4               # vertical gap between elements
 CLICK = 5             # drag threshold
 SHADOW_R = 16         # padding between ball and window edge
+PARTIAL_MS = 30       # partial 文本合并刷新间隔（~33fps 上限）
 
 # Colors
 C_BALL1 = QColor(160, 220, 245, 200)
@@ -68,6 +74,7 @@ class _Bridge(QObject):
     text_signal = pyqtSignal(str, bool, int)
     clear_signal = pyqtSignal()
     status_signal = pyqtSignal(str)
+    llm_done_signal = pyqtSignal(object, str, str)  # (payload, 原文, 功能名)
 
 
 class FloatingBallWindow(QWidget):
@@ -81,6 +88,7 @@ class FloatingBallWindow(QWidget):
         self._accumulated = []
         self._text_gen = 0
         self._drag = False
+        self._did_drag = False
         self._drag_pt = QPoint()
 
         self.setWindowFlags(
@@ -94,6 +102,7 @@ class FloatingBallWindow(QWidget):
         self._bridge.text_signal.connect(self._on_text)
         self._bridge.clear_signal.connect(self._on_clear)
         self._bridge.status_signal.connect(self._on_status)
+        self._bridge.llm_done_signal.connect(self._on_llm_done)
 
         # ---- children ----
         self._main = _Ball(self, "")
@@ -102,6 +111,9 @@ class FloatingBallWindow(QWidget):
         self._edit = QTextEdit(self)
         self._edit.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._edit.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        # 平时只读 + 不抢焦点（键盘输入留在目标窗口）；点击文字后切换为可编辑
+        self._edit.setReadOnly(True)
+        self._edit.setAcceptRichText(False)
         self._edit.setFocusPolicy(Qt.NoFocus)  # 禁止获取焦点，防止文字被输入到悬浮球自身
         self._edit.setStyleSheet(
             "QTextEdit{background:rgba(255,255,255,0.5);"
@@ -111,8 +123,14 @@ class FloatingBallWindow(QWidget):
             "background:rgba(255,255,255,0.35);}")
         self._edit.setAttribute(Qt.WA_ShowWithoutActivating)
         self._edit.hide()
-        # 点击文字区域 → 弹出编辑对话框（悬浮球自身禁止激活，无法直接编辑）
+        # 点击文字区域 → 就地进入编辑（不再弹独立编辑窗口）
+        # QTextEdit 的鼠标事件实际发给 viewport 子控件，过滤器要装在这两处
         self._edit.installEventFilter(self)
+        self._edit.viewport().installEventFilter(self)
+        # 就地编辑状态
+        self._editing = False
+        self._edit_backup = ""
+        self._prev_foreground = 0   # 进入编辑前的前台窗口句柄，编辑结束后还回去
 
         # ---- buttons (清除/复制/成稿/翻译/保存) ----
         # 未启用的功能不展示对应按钮（成稿/翻译分别由设置页开关控制）
@@ -152,9 +170,19 @@ class FloatingBallWindow(QWidget):
         # LLM callbacks (set externally by app.py)
         self._polish_cb = None
         self._translate_cb = None
+        # 手动 LLM 调用在后台线程跑，避免阻塞 UI
+        self._llm_busy = False
+        self._llm_seq = 0
         # 功能开关（由设置页控制）：关闭时对应按钮不展示
         self._polish_enabled = True
         self._translate_enabled = True
+
+        # partial 文本合并刷新：ASR 中间结果可能每秒几十次，
+        # 不合并的话每次都要 setPlainText + 重排重绘
+        self._pending_partial = None
+        self._partial_timer = QTimer(self)
+        self._partial_timer.setSingleShot(True)
+        self._partial_timer.timeout.connect(self._flush_pending_text)
 
         self._saved_x = self._saved_y = -1
         self._pos_small()
@@ -180,6 +208,11 @@ class FloatingBallWindow(QWidget):
     @pyqtSlot()
     def _on_clear(self):
         """主线程：执行清空逻辑"""
+        if self._editing:
+            self._end_edit(commit=False)
+        self._invalidate_llm()
+        self._partial_timer.stop()
+        self._pending_partial = None
         self._text_gen += 1
         self._accumulated.clear()
         self._text = ""
@@ -241,12 +274,30 @@ class FloatingBallWindow(QWidget):
         if gen < self._text_gen:
             return
         if final:
+            # 定稿立即显示：丢弃还没刷出的 partial
+            self._partial_timer.stop()
+            self._pending_partial = None
             self._accumulated.append(text)
             self._text = "\n".join(self._accumulated)
+            self._show(self._text)
+            return
+        # 中间结果：只记住最新的，按 PARTIAL_MS 合并刷新
+        self._pending_partial = (text, gen)
+        if not self._partial_timer.isActive():
+            self._partial_timer.start(PARTIAL_MS)
+
+    def _flush_pending_text(self):
+        pending = self._pending_partial
+        if not pending:
+            return
+        self._pending_partial = None
+        text, gen = pending
+        if gen < self._text_gen:
+            return
+        if self._accumulated:
+            self._text = "\n".join(self._accumulated) + "\n" + text
         else:
             self._text = text
-            if self._accumulated:
-                self._text = "\n".join(self._accumulated) + "\n" + text
         self._show(self._text)
 
     def _recover_reset(self):
@@ -285,61 +336,112 @@ class FloatingBallWindow(QWidget):
     # ========== layout ==========
 
     def _pos_small(self):
+        self._layout_key = None
         self.setFixedSize(88, 88)
         self._main.move(SHADOW_R, SHADOW_R)
 
     def _show(self, text):
+        # 新结果到达时退出编辑态（丢弃未提交的编辑，用新文本覆盖）
+        if self._editing:
+            self._end_edit(commit=False)
+        # 新文本到达作废还在路上的手动 LLM 结果，避免旧结果覆盖新内容
+        if self._llm_busy:
+            self._invalidate_llm()
         self._has_text = True
-        self._edit.setText(text)
-        self._edit.show()
+        self._text = text
+        if self._edit.toPlainText() != text:
+            self._edit.setPlainText(text)
+        if not self._edit.isVisible():
+            self._edit.show()
         self._relayout()
         self._clamp()
-        self.update()
 
-    # ========== 点击文字 → 非模态编辑窗口 ==========
+    # ========== 点击文字 → 就地编辑 ==========
 
     def eventFilter(self, obj, event):
-        if obj is self._edit and event.type() == QEvent.MouseButtonPress:
-            if event.button() == Qt.LeftButton:
-                self._open_editor()
-                return True  # 拦截点击，避免误触发窗口拖动
+        if obj is self._edit or obj is self._edit.viewport():
+            et = event.type()
+            if et == QEvent.MouseButtonPress:
+                if event.button() == Qt.LeftButton:
+                    if not self._editing:
+                        self._begin_edit()
+                    # 不拦截：让 QTextEdit 处理这次点击（光标落点 / 选区）
+                    return False
+            elif et == QEvent.FocusOut:
+                if self._editing:
+                    self._end_edit(commit=True)
+            elif et == QEvent.KeyPress and self._editing:
+                key = event.key()
+                if key == Qt.Key_Escape:
+                    self._end_edit(commit=False)
+                    return True
+                if key in (Qt.Key_Return, Qt.Key_Enter) and (event.modifiers() & Qt.ControlModifier):
+                    self._end_edit(commit=True)
+                    return True
         return super().eventFilter(obj, event)
 
-    def _open_editor(self):
-        text = self._edit.toPlainText()
-        if not text.strip():
-            self.show_toast("暂无内容")
-            return
-        # 计算编辑器位置：在悬浮球旁边
-        screen = self.screen()
-        scr = screen.availableGeometry() if screen else None
-        if scr is None:
-            self.show_toast("无法打开编辑器")
-            return
-        cx = self.x() + self.width() // 2
-        cy = self.y() + self.height() // 2
-        right = cx > scr.width() // 2
-        bottom = cy > scr.height() // 2
-        # 编辑器窗口位置：悬浮球右侧/左侧展开
-        if right:
-            ex = self.x() - 460
-        else:
-            ex = self.x() + self.width() + 4
-        ey = self.y() - 20
-        # 不超出屏幕范围
-        ex = max(scr.left() + 10, min(ex, scr.width() - 470))
-        ey = max(scr.top() + 10, min(ey, scr.height() - 240))
+    def _point_on_text(self, gpos: QPoint) -> bool:
+        """屏幕坐标 gpos 是否落在文字框上（用 Qt 逻辑坐标，与 HiDPI 缩放一致）"""
+        if not self._edit.isVisible():
+            return False
+        return self._edit.rect().contains(self._edit.mapFromGlobal(gpos))
 
-        editor = MiniEditor(text, self)
-        editor.set_geometry(ex, ey, 460, 220)
-        editor.editor_accepted.connect(self._on_editor_accepted)
-        editor.show()
+    def _click_on_text(self) -> bool:
+        """鼠标是否落在文字框上（判断这一次 WM_MOUSEACTIVATE 要不要激活窗口）"""
+        try:
+            return self._point_on_text(QCursor.pos())
+        except Exception:
+            return False
 
-    def _on_editor_accepted(self, text: str):
-        if text != self._edit.toPlainText():
-            self._show(text)
-        QApplication.clipboard().setText(text)
-        self.show_toast("已修改并复制")
+    def _begin_edit(self):
+        """进入就地编辑：解锁文字框、拿键盘焦点"""
+        if not self._has_text or self._editing:
+            return
+        self._editing = True
+        self._edit_backup = self._edit.toPlainText()
+        self._edit.setReadOnly(False)
+        self._edit.setFocusPolicy(Qt.StrongFocus)
+        self._edit.setCursor(Qt.IBeamCursor)
+        self._edit.setFocus(Qt.MouseFocusReason)
+        self.activateWindow()
+        # 光标放到末尾，方便接着改
+        self._edit.moveCursor(QTextCursor.End)
+        self._edit.ensureCursorVisible()
+
+    def _end_edit(self, commit: bool = True):
+        """退出就地编辑。commit=True 时把修改写回文本状态与剪贴板"""
+        if not self._editing:
+            return
+        self._editing = False
+        new_text = self._edit.toPlainText().strip()
+        if commit and new_text and new_text != self._edit_backup.strip():
+            self._text = new_text
+            if new_text != self._edit.toPlainText():
+                self._edit.setPlainText(new_text)
+            QApplication.clipboard().setText(new_text)
+            self.show_toast("已修改并复制")
+        elif not commit or not new_text:
+            # Esc 取消 / 被删成空 → 恢复原文本
+            self._edit.setPlainText(self._edit_backup)
+        self._edit.setReadOnly(True)
+        self._edit.setFocusPolicy(Qt.NoFocus)
+        self._edit.unsetCursor()
+        self._edit.clearFocus()
+        self._restore_prev_foreground()
+
+    def _restore_prev_foreground(self):
+        """编辑结束：如果焦点还在我们窗口上，还给编辑前的窗口"""
+        prev = self._prev_foreground
+        self._prev_foreground = 0
+        if not prev:
+            return
+        try:
+            fg = _user32.GetForegroundWindow()
+            if fg and int(fg) == int(self.winId()):
+                _user32.SetForegroundWindow(ctypes.wintypes.HWND(prev))
+        except Exception:
+            pass
+
 
     def _relayout(self):
         """根据屏幕位置重新布局（四象限自适应）"""
@@ -359,6 +461,14 @@ class FloatingBallWindow(QWidget):
 
         # 只展示启用的功能按钮；未启用的显式隐藏
         btns = self._visible_btns()
+
+        # 布局只取决于象限与可见按钮集合 —— 没变就不重设尺寸/几何
+        # （partial 文本更新和拖动时每帧都会调 _relayout，缓存后只剩一次比较）
+        key = (right, bottom, tuple(b.text() for b in btns))
+        if key == getattr(self, "_layout_key", None):
+            return
+        self._layout_key = key
+
         for b in self._side_btns:
             if b not in btns:
                 b.hide()
@@ -427,14 +537,17 @@ class FloatingBallWindow(QWidget):
             self.move(50, 50)
         self._clamp()
 
-    def _clamp(self):
+    def _clamp(self, emit=True):
+        """把窗口夹回屏幕内。只有真的移动了才发 position_changed（避免每次 partial 写盘）"""
         if self.screen() is None:
             return
         scr = self.screen().availableGeometry()
         x = max(scr.left(), min(self.x(), scr.width() - self.width()))
         y = max(scr.top(), min(self.y(), scr.height() - self.height()))
-        self.move(x, y)
-        self.position_changed.emit()
+        if (x, y) != (self.x(), self.y()):
+            self.move(x, y)
+            if emit:
+                self.position_changed.emit()
 
     # ========== 置顶看护 ==========
 
@@ -505,8 +618,11 @@ class FloatingBallWindow(QWidget):
     # ========== events (drag on main ball only) ==========
 
     def mousePressEvent(self, e):
+        if self._editing:
+            self._end_edit(commit=True)
         if e.button() == Qt.LeftButton:
             self._drag = True
+            self._did_drag = False
             self._drag_pt = e.globalPos()
 
     def mouseMoveEvent(self, e):
@@ -515,22 +631,31 @@ class FloatingBallWindow(QWidget):
         delta = e.globalPos() - self._drag_pt
         if delta.manhattanLength() > CLICK:
             self.move(self.pos() + delta)
+            self._did_drag = True
             self._drag_pt = e.globalPos()
-            # 拖动时实时更新布局（四象限自适应翻转）
+            # 拖动时实时更新布局（四象限自适应翻转；未变象限时 _relayout 直接返回）
             if self._has_text:
                 self._relayout()
 
     def mouseReleaseEvent(self, e):
         if e.button() == Qt.LeftButton and self._drag:
             self._drag = False
-            was_drag = (e.globalPos() - self._drag_pt).manhattanLength() > CLICK
-            if was_drag and self._has_text:
-                self._clamp()
-                self._relayout()
+            if self._did_drag:
+                self._did_drag = False
+                self._clamp(emit=False)
+                if self._has_text:
+                    self._relayout()
+                self.position_changed.emit()
 
     # ========== handlers ==========
 
     def _on_btn(self, label):
+        if self._editing:
+            self._end_edit(commit=True)
+        # 若有还没刷出的 partial，先刷出来，保证按钮读到的是最新文字
+        if self._pending_partial is not None:
+            self._partial_timer.stop()
+            self._flush_pending_text()
         if label == "清除":
             self.clear_text()
             return
@@ -541,14 +666,12 @@ class FloatingBallWindow(QWidget):
             QApplication.clipboard().setText(t)
             self.show_toast("已复制")
             return
-        # 异步操作通过 QTimer.singleShot 在后台运行
         # 未启用的功能按钮本就不展示，这里只做防御性拦截
         if label == "成稿":
             if not self._polish_enabled:
                 return
             if self._polish_cb and t:
-                self._edit.setPlainText("整理中…")
-                QTimer.singleShot(50, lambda: self._run_async(self._polish_cb, t, "成稿"))
+                self._start_llm(self._polish_cb, t, "成稿")
             elif not t:
                 self.show_toast("暂无内容")
             return
@@ -556,8 +679,7 @@ class FloatingBallWindow(QWidget):
             if not self._translate_enabled:
                 return
             if self._translate_cb and t:
-                self._edit.setPlainText("翻译中…")
-                QTimer.singleShot(50, lambda: self._run_async(self._translate_cb, t, "翻译"))
+                self._start_llm(self._translate_cb, t, "翻译", "翻译中…")
             elif not t:
                 self.show_toast("暂无内容")
             return
@@ -574,28 +696,54 @@ class FloatingBallWindow(QWidget):
             except Exception as e:
                 self.show_toast(f"保存失败: {e}")
 
-    def _run_async(self, cb, text, label=""):
-        """Run callback (now sync) and update text on completion
+    def _invalidate_llm(self):
+        """作废还在路上的手动 LLM 结果（新文本到达 / 清空时）"""
+        self._llm_seq += 1
+        self._llm_busy = False
 
-        成功时同时写剪贴板 —— 悬浮球显示和剪贴板必须一致，
-        否则用户看到成稿后的文字、Ctrl+V 却粘到成稿前的旧文本。
+    def _start_llm(self, cb, text, label="", pending_text="整理中…"):
+        """在后台线程跑 LLM 调用，完成后经信号回到主线程更新 UI。
 
-        label 为功能名（成稿/翻译），用于完成提示；
-        失败时直接显示后端返回的错误信息。
+        之前这里在主线程同步等 fut.result(timeout=15) —— 点「成稿」/「翻译」
+        会冻结整个界面（最长 15 秒）。现在丢到工作线程，UI 全程可响应。
         """
-        try:
-            result = cb(text)
-            if result and result.text and not result.error:
-                self._edit.setPlainText(result.text)
-                self._text = result.text
-                QApplication.clipboard().setText(result.text)
-                self.show_toast(f"{label}完成" if label else "完成")
-            elif result and result.error:
-                self._edit.setPlainText(text)
-                self.show_toast(result.error)
-        except Exception as e:
-            self._edit.setPlainText(text)
-            self.show_toast(f"失败: {e}")
+        if self._llm_busy:
+            return
+        self._llm_busy = True
+        self._llm_seq += 1
+        seq = self._llm_seq
+        self._edit.setPlainText(pending_text)
+
+        def worker():
+            try:
+                result = cb(text)
+            except Exception as e:
+                result = {"__error__": f"失败: {e}"}
+            self._bridge.llm_done_signal.emit((result, seq), text, label)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @pyqtSlot(object, str, str)
+    def _on_llm_done(self, payload, original, label):
+        """主线程：收到后台线程的 LLM 结果后更新文字/剪贴板/提示"""
+        result, seq = payload
+        if seq != self._llm_seq:
+            return  # 已被新文本或清除作废
+        self._llm_busy = False
+        if isinstance(result, dict) and "__error__" in result:
+            self._edit.setPlainText(original)
+            self.show_toast(result["__error__"])
+            return
+        if result and result.text and not result.error:
+            self._edit.setPlainText(result.text)
+            self._text = result.text
+            QApplication.clipboard().setText(result.text)
+            self.show_toast(f"{label}完成" if label else "完成")
+        elif result and result.error:
+            self._edit.setPlainText(original)
+            self.show_toast(result.error)
+        else:
+            self._edit.setPlainText(original)
 
     def show_toast(self, msg):
         self._toast.setText(msg)
@@ -618,11 +766,20 @@ class FloatingBallWindow(QWidget):
     # ========== Windows native event: 阻止窗口获得焦点 ==========
 
     def nativeEvent(self, eventType, message):
-        """阻止悬浮球窗口成为前台窗口，确保键盘输入始终发往目标窗口"""
+        """阻止悬浮球窗口成为前台窗口，确保键盘输入始终发往目标窗口。
+
+        例外：鼠标落在文字框上时允许激活 —— 只有窗口被激活，
+        文字框才能拿到键盘焦点，才能在其中直接修改生成出来的文字。
+        """
         if eventType == "windows_generic_MSG":
             msg = ctypes.wintypes.MSG.from_address(message.__int__())
             if msg.message == 0x0021:  # WM_MOUSEACTIVATE
-                # MA_NOACTIVATE = 3 → 鼠标点击时不激活窗口
+                if self._click_on_text():
+                    if not self._editing:
+                        # 记下激活前的窗口，编辑结束后还回去
+                        self._prev_foreground = int(_user32.GetForegroundWindow() or 0)
+                    return True, 1  # MA_ACTIVATE
+                # MA_NOACTIVATE = 3 → 点其它地方不激活窗口
                 return True, 3
         return super().nativeEvent(eventType, message)
 
@@ -721,111 +878,6 @@ class _Ball(QWidget):
             p.setBrush(QColor(0, 200, 0, 220))
             p.setPen(Qt.NoPen)
             p.drawEllipse(cx2 - s // 2, cy2 - s // 2, s, s)
-
-
-class MiniEditor(QWidget):
-    """非模态编辑窗口 — 点击悬浮球文字时弹出，支持直接编辑"""
-    editor_accepted = pyqtSignal(str)
-
-    def __init__(self, text, parent=None):
-        super().__init__(None)  # 独立窗口，非父窗口子控件
-        self.setWindowTitle("编辑文字")
-        self.setWindowFlags(
-            Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint
-            | Qt.Tool)
-        self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setAttribute(Qt.WA_DeleteOnClose)
-        self.setStyleSheet("""
-            MiniEditor {
-                background: rgba(255, 255, 255, 0.92);
-                border: 1px solid rgba(150, 200, 230, 0.55);
-                border-radius: 10px;
-            }
-        """)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 8)
-        layout.setSpacing(6)
-
-        self._edit = QTextEdit(text)
-        self._edit.setPlaceholderText("直接修改识别结果…")
-        self._edit.setStyleSheet("""
-            QTextEdit {
-                background: rgba(255,255,255,0.85);
-                color: #1a1a1a;
-                font-size: 14px;
-                border: 1px solid rgba(135,206,235,0.4);
-                border-radius: 6px;
-                padding: 8px 10px;
-            }
-            QTextEdit:focus {
-                border-color: rgba(135,206,235,0.8);
-                background: rgba(255,255,255,0.95);
-            }
-        """)
-        layout.addWidget(self._edit, 1)
-
-        btn_lay = QHBoxLayout()
-        btn_lay.setSpacing(6)
-
-        self._status_label = QLabel("Ctrl+Enter 确定  |  Esc 取消")
-        self._status_label.setStyleSheet("color: #999; font-size: 11px;")
-
-        ok_btn = QPushButton("确定并复制")
-        ok_btn.setFixedSize(100, 30)
-        ok_btn.setStyleSheet("""
-            QPushButton {
-                background: rgba(80, 180, 230, 0.8);
-                color: white;
-                border: none;
-                border-radius: 6px;
-                font-size: 13px;
-                font-weight: bold;
-            }
-            QPushButton:hover {
-                background: rgba(60, 160, 220, 0.9);
-            }
-            QPushButton:pressed {
-                background: rgba(40, 140, 200, 1.0);
-            }
-        """)
-        ok_btn.clicked.connect(self._accept)
-
-        cancel_btn = QPushButton("取消")
-        cancel_btn.setFixedSize(70, 30)
-        cancel_btn.setStyleSheet("""
-            QPushButton {
-                background: rgba(200, 200, 200, 0.6);
-                color: #333;
-                border: none;
-                border-radius: 6px;
-                font-size: 13px;
-            }
-            QPushButton:hover {
-                background: rgba(180, 180, 180, 0.7);
-            }
-        """)
-        cancel_btn.clicked.connect(self.close)
-
-        btn_lay.addWidget(self._status_label)
-        btn_lay.addStretch(1)
-        btn_lay.addWidget(ok_btn)
-        btn_lay.addWidget(cancel_btn)
-        layout.addLayout(btn_lay)
-
-        # 快捷键
-        QShortcut(QKeySequence("Ctrl+Return"), self).activated.connect(self._accept)
-        QShortcut(QKeySequence("Escape"), self).activated.connect(self.close)
-
-        self._edit.setFocus()
-
-    def set_geometry(self, x, y, w, h):
-        self.setGeometry(x, y, w, h)
-
-    def _accept(self):
-        text = self._edit.toPlainText()
-        self.editor_accepted.emit(text)
-        self.close()
 
 
 class _FuncBtn(QPushButton):
