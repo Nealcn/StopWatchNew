@@ -1,8 +1,13 @@
-"""悬浮球交互界面 — 主球 + 复制球 + 对角矩形 + 居中文本编辑框"""
+"""悬浮球交互界面 — 主球 + 弹性拖拽 / 屏幕边缘磁吸 / 贴边窄条 + 居中文本编辑框"""
 import logging
+import math
 import threading
+import time
 from PyQt5.QtWidgets import QWidget, QLabel, QTextEdit, QApplication, QPushButton
-from PyQt5.QtCore import Qt, QTimer, QPoint, QEvent, pyqtSignal, pyqtSlot, QObject
+from PyQt5.QtCore import (
+    Qt, QTimer, QPoint, QEvent, pyqtSignal, pyqtSlot, QObject,
+    QRect, QRectF, QElapsedTimer,
+)
 from PyQt5.QtGui import QPainter, QColor, QPen, QRadialGradient, QFont, QTextCursor, QCursor
 import ctypes.wintypes
 import ctypes
@@ -53,6 +58,7 @@ def _rects_overlap(a, b):
     return not (a.right <= b.left or b.right <= a.left or
                 a.bottom <= b.top or b.bottom <= a.top)
 
+
 BALL_R = 20           # 40px diameter
 TEXT_W = 280
 TEXT_H = 100
@@ -60,6 +66,51 @@ GAP = 4               # vertical gap between elements
 CLICK = 5             # drag threshold
 SHADOW_R = 16         # padding between ball and window edge
 PARTIAL_MS = 30       # partial 文本合并刷新间隔（~33fps 上限）
+
+# ---- 弹性 / 停靠参数 ----
+SNAP_DIST = 60.0          # 距左右屏幕边缘多少逻辑像素内松手会吸附
+MAGNET_PULL = 14.0        # 拖拽时磁吸最大提前量（px）
+DOCK_WIN_W = 24           # 停靠态窗口宽（含透明命中区）
+DOCK_WIN_H = 96           # 停靠态窗口高
+DOCK_STRIP_W = 10.0       # 可见窄条宽
+DOCK_STRIP_HOVER_W = 14.0 # 悬停时可见窄条宽
+DOCK_STRIP_H = 72.0       # 可见窄条高
+PEEL_DIST = 20.0          # 从窄条拖离多少像素算剥离
+ANIM_MS = 16              # 动画帧间隔（~60fps），静止时定时器停止
+
+SPRING_K_POS = 260.0      # 位置弹簧刚度（ω0≈16.1）
+SPRING_C_POS = 26.0       # 位置阻尼（ζ≈0.81，60px 吸附过冲约 1.7px）
+SPRING_K_MORPH = 220.0    # 停靠形变过渡（ζ≈0.74，约 2.9% 过冲）
+SPRING_C_MORPH = 22.0
+SPRING_K_HOVER = 420.0    # 悬停变宽跟手
+SPRING_C_HOVER = 30.0
+SPRING_K_DEFORM = 240.0   # 拖拽形变 / 果冻抖动（ω0≈15.5）
+SPRING_C_DEFORM = 9.5     # 阻尼比 ζ≈0.31：欠阻尼，松手/停顿后来回弹几下
+JELLY_PICKUP_V = 2.8      # 按住小球时的形变初速度（“弹一下”）
+CARRY_VEL_MAX = 150.0     # 松手携带速度上限（对应位置过冲 ≤4px）
+
+
+def _spring_step(pos, vel, target, k, c, dt):
+    """半隐式欧拉弹簧积分；dt 截断并按 ≤8ms 子步切分保证稳定。返回 (pos, vel)。"""
+    if dt <= 0.0:
+        return pos, vel
+    dt = min(dt, 0.032)
+    n = max(1, int(dt / 0.008) + 1)
+    h = dt / n
+    for _ in range(n):
+        a = k * (target - pos) - c * vel
+        vel += a * h
+        pos += vel * h
+    return pos, vel
+
+
+def _lerp(a, b, t):
+    return a + (b - a) * t
+
+
+def _clampf(v, lo, hi):
+    return lo if v < lo else (hi if v > hi else v)
+
 
 # Colors
 C_BALL1 = QColor(160, 220, 245, 200)
@@ -87,7 +138,6 @@ class FloatingBallWindow(QWidget):
         self._has_text = False
         self._accumulated = []
         self._text_gen = 0
-        self._drag = False
         self._did_drag = False
         self._drag_pt = QPoint()
 
@@ -184,6 +234,50 @@ class FloatingBallWindow(QWidget):
         self._partial_timer.setSingleShot(True)
         self._partial_timer.timeout.connect(self._flush_pending_text)
 
+        # ---- 停靠 / 弹性状态 ----
+        self._dock_edge = None          # None | "left" | "right"
+        self._dock_y = -1               # 窄条中心的屏幕 y 坐标
+        self._dock_screen = ""          # 停靠所在屏幕名
+        self._docked = False            # 当前是否为贴边窄条形态（无文字）
+        self._win_x = 0.0
+        self._win_y = 0.0
+
+        # 拖拽状态
+        self._drag_mode = None          # None | "free" | "strip"
+        self._drag_raw = [0.0, 0.0]
+        self._press_pos = QPoint()
+        self._strip_base = [0, 0]
+        self._strip_moved = 0.0
+        self._drag_vx = 0.0
+        self._drag_vy = 0.0
+        self._move_clock = QElapsedTimer()
+        self._move_clock.start()
+        self._last_move_time = 0.0
+        self._magnet_strength = 0.0
+        self._magnet_edge = None
+
+        # 动画引擎
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(ANIM_MS)
+        self._anim_timer.timeout.connect(self._anim_tick)
+        self._anim_clock = QElapsedTimer()
+        self._anim_clock.start()
+        self._sp_pos = [0.0, 0.0]
+        self._sp_vel = [0.0, 0.0]
+        self._sp_target = [0.0, 0.0]
+        self._sp_active = False
+        self._pending_emit = False
+        self._dock_anim = None          # dict | None
+        self._hover_t = 0.0
+        self._hover_v = 0.0
+        self._hover_target = 0.0
+        self._hover_active = False
+        # 拖拽形变（dx, dy, sx, sy）
+        self._def_curr = [0.0, 0.0, 1.0, 1.0]
+        self._def_target = [0.0, 0.0, 1.0, 1.0]
+        self._def_vel = [0.0, 0.0, 0.0, 0.0]
+        self._def_active = False
+
         self._saved_x = self._saved_y = -1
         self._pos_small()
         self._init_pos()
@@ -216,13 +310,22 @@ class FloatingBallWindow(QWidget):
         self._text_gen += 1
         self._accumulated.clear()
         self._text = ""
+        was_docked_strip = self._docked
         self._has_text = False
         self._edit.clear()
         self._edit.hide()
         for b in self._side_btns:
             b.hide()
         self._toast.hide()
-        self._pos_small()
+        self._reset_deform()
+        if self._dock_edge:
+            # 停靠态：回到贴边窄条（保持 _dock_y）
+            self._layout_key = None
+            self._restore_docked_strip()
+            if not was_docked_strip:
+                self.position_changed.emit()
+        else:
+            self._pos_small()
 
     def set_connected(self, connected: bool):
         """Set BLE connection state (shows green dot on main ball)"""
@@ -261,11 +364,25 @@ class FloatingBallWindow(QWidget):
             return
         self._relayout()
 
-    def load_pos(self, x, y):
+    def load_pos(self, x, y, dock_edge="", dock_y=-1, dock_screen=""):
         self._saved_x, self._saved_y = x, y
+        edge = dock_edge if (dock_edge in ("left", "right") and dock_y >= 0) else None
+        self._dock_edge = edge
+        self._dock_y = dock_y if edge else -1
+        self._dock_screen = dock_screen if edge else ""
+        # 应用启动时在 show() 前调用：立即把位置/停靠形态恢复到窗口上
+        if not self.isVisible():
+            self._init_pos()
 
     def save_pos(self):
         return self.x(), self.y()
+
+    def save_state(self):
+        """持久化状态：(x, y, 停靠边, 窄条中心 y, 停靠屏幕名)"""
+        if self._dock_edge:
+            return (self.x(), self.y(), self._dock_edge,
+                    int(self._dock_y), self._dock_screen)
+        return (self.x(), self.y(), "", -1, "")
 
     # ========== slots (main thread) ==========
 
@@ -337,8 +454,11 @@ class FloatingBallWindow(QWidget):
 
     def _pos_small(self):
         self._layout_key = None
+        self._docked = False
+        self._main.use_free_widget()
         self.setFixedSize(88, 88)
         self._main.move(SHADOW_R, SHADOW_R)
+        self._sync_pos()
 
     def _show(self, text):
         # 新结果到达时退出编辑态（丢弃未提交的编辑，用新文本覆盖）
@@ -347,14 +467,23 @@ class FloatingBallWindow(QWidget):
         # 新文本到达作废还在路上的手动 LLM 结果，避免旧结果覆盖新内容
         if self._llm_busy:
             self._invalidate_llm()
+        # 动画途中来文字：先收尾动画，再按最终形态布局
+        if self._dock_anim is not None or self._sp_active:
+            self._finish_animation_now(emit=True)
+        was_text = self._has_text
         self._has_text = True
         self._text = text
         if self._edit.toPlainText() != text:
             self._edit.setPlainText(text)
         if not self._edit.isVisible():
             self._edit.show()
+        if (not was_text) and self._dock_edge:
+            self._enter_docked_text_layout()
+            return
         self._relayout()
-        self._clamp()
+        # 停靠+文字展开的窗口定位由 _enter_docked_text_layout 锚定，这里不夹取
+        if not (self._has_text and self._dock_edge):
+            self._clamp()
 
     # ========== 点击文字 → 就地编辑 ==========
 
@@ -442,18 +571,23 @@ class FloatingBallWindow(QWidget):
         except Exception:
             pass
 
-
     def _relayout(self):
         """根据屏幕位置重新布局（四象限自适应）"""
         if not self._has_text:
             return
-        if self.screen() is None:
+        scr = self._current_geom()
+        if scr is None:
             return
-        scr = self.screen().availableGeometry()
-        cx = self.x() + self.width() // 2
-        cy = self.y() + self.height() // 2
-        right = cx > scr.width() // 2
-        bottom = cy > scr.height() // 2
+        if self._dock_edge:
+            # 停靠+文字展开：水平方向固定朝屏幕内侧，竖向按锚点在中线哪边决定
+            right = self._dock_edge == "right"
+            bottom = self._dock_y > scr.top() + scr.height() // 2
+        else:
+            # 用球心（而不是窗口中心）判定象限：停靠展开 ↔ 自由拖动切换时布局保持一致
+            cx = self.x() + self._main.x() + self._main.width() // 2
+            cy = self.y() + self._main.y() + self._main.height() // 2
+            right = cx > scr.left() + scr.width() // 2
+            bottom = cy > scr.top() + scr.height() // 2
 
         bw, bh = 48, 28
         m = SHADOW_R
@@ -464,6 +598,7 @@ class FloatingBallWindow(QWidget):
 
         # 布局只取决于象限与可见按钮集合 —— 没变就不重设尺寸/几何
         # （partial 文本更新和拖动时每帧都会调 _relayout，缓存后只剩一次比较）
+        anchored = self._dock_edge in ("left", "right")
         key = (right, bottom, tuple(b.text() for b in btns))
         if key == getattr(self, "_layout_key", None):
             return
@@ -474,6 +609,42 @@ class FloatingBallWindow(QWidget):
                 b.hide()
         n = len(btns)
         total_w = n * bw + max(n - 1, 0) * 4
+
+        if anchored:
+            # 停靠+文字展开：保持贴边窄条形态（不变回圆球），面板贴着窄条向屏幕内展开。
+            # 窗口整体仍在屏内，窄条紧贴屏幕左/右边缘（避免跨屏触发混合 DPI 缩放）。
+            # 右侧：窄条区 24px 贴右边；左侧：贴左边；文字宽 280，两侧留 16px 间隙。
+            w = m + TEXT_W + 16 + int(DOCK_STRIP_W)   # 16 + 280 + 16 + 10 = 322
+            if right:
+                tx = m
+                strip_x = w - DOCK_WIN_W         # 298；可见窄条在其右侧 10px，贴屏幕右缘
+            else:
+                tx = int(DOCK_STRIP_W) + 16      # 26；可见窄条在窗口最左 10px
+                strip_x = 0
+            h = m + bh + 4 + TEXT_H + 4 + bsz + m  # 224
+            if bottom:
+                # 窄条控件 24x96 放在窗口底部；可见窄条中心 = 窗口 y + (h-96) + 48 = h-48
+                strip_y = h - DOCK_WIN_H         # 128
+                ty = m + bh + 4                  # 48
+                by = m                           # 按钮在文字上方
+            else:
+                # 窄条控件 24x96 放在窗口顶部；可见窄条中心 = 窗口 y + 48
+                strip_y = 0
+                ty = m + bsz + GAP               # 76
+                by = ty + TEXT_H + 4             # 按钮在文字下方
+            self.setFixedSize(w, h)
+            self._main.use_strip_widget(self._dock_edge, DOCK_WIN_W, DOCK_WIN_H)
+            self._main.move(strip_x, strip_y)
+            self._main.set_strip_hover(self._hover_t)
+            self._edit.setGeometry(tx, ty, TEXT_W, TEXT_H)
+            btn_x = tx + (TEXT_W - total_w) // 2
+            for i, b in enumerate(btns):
+                b.move(btn_x + i * (bw + 4), by)
+                b.show()
+            return
+
+        # 自由文字态小球回到 56x56 自由绘制控件
+        self._main.use_free_widget()
 
         if right:
             # 球在右
@@ -531,23 +702,505 @@ class FloatingBallWindow(QWidget):
                     b.show()
 
     def _init_pos(self):
+        if self._dock_edge in ("left", "right") and self._dock_y >= 0:
+            self._restore_docked_strip()
+            return
         if self._saved_x > 0:
             self.move(self._saved_x, self._saved_y)
         else:
             self.move(50, 50)
+        self._sync_pos()
         self._clamp()
+
+    # ========== 屏幕几何 / 停靠布局 ==========
+
+    def _current_geom(self):
+        """当前窗口所在屏幕的可用区域"""
+        scr_obj = self.screen()
+        if scr_obj is None:
+            scr_obj = QApplication.primaryScreen()
+        if scr_obj is not None:
+            return scr_obj.availableGeometry()
+        return QRect(0, 0, 1920, 1080)
+
+    @staticmethod
+    def _screen_obj_at(cx, cy):
+        """指定屏幕坐标点所在的屏幕对象（多屏用；点越界时取最近的屏幕）"""
+        scr_obj = QApplication.screenAt(QPoint(int(cx), int(cy)))
+        if scr_obj is not None:
+            return scr_obj
+        best = None
+        best_d = None
+        for s in QApplication.screens():
+            g = s.availableGeometry()
+            dx = max(g.left() - cx, 0.0, cx - (g.left() + g.width() - 1))
+            dy = max(g.top() - cy, 0.0, cy - (g.top() + g.height() - 1))
+            d = dx * dx + dy * dy
+            if best_d is None or d < best_d:
+                best, best_d = s, d
+        return best or QApplication.primaryScreen()
+
+    def _screen_geom_at(self, cx, cy):
+        scr_obj = self._screen_obj_at(cx, cy)
+        if scr_obj is not None:
+            return scr_obj.availableGeometry()
+        return QRect(0, 0, 1920, 1080)
+
+    def _screen_obj_for_dock(self):
+        """停靠所在屏幕对象（按保存的屏幕名恢复，找不到则回退当前屏）"""
+        if self._dock_screen:
+            for s in QApplication.screens():
+                if s.name() == self._dock_screen:
+                    return s
+        scr_obj = self.screen() or QApplication.primaryScreen()
+        if scr_obj is not None:
+            self._dock_screen = scr_obj.name()
+        return scr_obj
+
+    def _screen_for_dock(self):
+        scr_obj = self._screen_obj_for_dock()
+        if scr_obj is not None:
+            return scr_obj.availableGeometry()
+        return QRect(0, 0, 1920, 1080)
+
+    def _sync_pos(self):
+        self._win_x, self._win_y = float(self.x()), float(self.y())
+
+    def _enter_docked_text_layout(self):
+        """停靠窄条收到文字：展开文字面板，贴边位置锚定不跳"""
+        self._layout_key = None
+        self._docked = False
+        self._hover_t = 0.0
+        self._hover_v = 0.0
+        self._hover_target = 0.0
+        self._hover_active = False
+        # 先把小窗口移到最终停靠展开位置再 resize：跨在混合 DPI 屏幕交界时
+        # 先 resize 再 move 会被系统按旧屏幕 DPI 缩放窗口（尺寸比例错乱）。
+        edge = self._dock_edge
+        if edge in ("left", "right"):
+            scr = self._screen_for_dock()
+            right = edge == "right"
+            L, T = scr.left(), scr.top()
+            R = L + scr.width()
+            B = T + scr.height()
+            w = 322
+            h = 224
+            bottom = self._dock_y > T + scr.height() // 2
+            ball_off_y = (h - 48) if bottom else 48
+            px = (R - w) if right else L
+            py = max(T, min(self._dock_y - ball_off_y, B - h))
+            self.move(int(px), int(py))
+            self._win_x, self._win_y = float(int(px)), float(int(py))
+        self._relayout()
+        self._position_docked_text()
+
+    def _position_docked_text(self):
+        """停靠+文字展开时定位窗口：球贴着停靠边，面板向屏幕内展开"""
+        if not (self._has_text and self._dock_edge and self._layout_key):
+            return
+        scr = self._screen_for_dock()
+        right, bottom, _ = self._layout_key
+        w, h = self.width(), self.height()
+        L, T = scr.left(), scr.top()
+        R = L + scr.width()
+        B = T + scr.height()
+        # 停靠展开态展示的是窄条控件（24x96）：上置时可见中心在窗口 y+48，下置时在 h-48
+        ball_off_y = (h - 48) if bottom else 48
+        x = (R - w) if right else L
+        y = self._dock_y - ball_off_y
+        y = max(T, min(y, B - h))
+        x = int(x)
+        y = int(y)
+        self.move(x, y)
+        self._win_x, self._win_y = float(x), float(y)
+        self._dock_y = y + ball_off_y
+
+    def _restore_docked_strip(self):
+        """恢复到贴边窄条形态（窗口 24x96，可见条 10x72 贴边）"""
+        edge = self._dock_edge
+        if edge not in ("left", "right"):
+            self._pos_small()
+            return
+        scr = self._screen_for_dock()
+        L, T = scr.left(), scr.top()
+        R = L + scr.width()
+        B = T + scr.height()
+        y = self._dock_y - DOCK_WIN_H // 2
+        y = max(T, min(y, B - DOCK_WIN_H))
+        x = L if edge == "left" else R - DOCK_WIN_W
+        self._layout_key = None
+        self._dock_anim = None
+        self._sp_active = False
+        self._pending_emit = False
+        self._docked = True
+        self._hover_t = 0.0
+        self._hover_v = 0.0
+        self._hover_target = 0.0
+        self._hover_active = False
+        self._reset_deform()
+        # 先移动到最终贴边坐标再改尺寸：若窗口此刻跨在 DPI 不同的两块屏幕交界上
+        # （例如主屏左缘外挂 24px 展开面板），先 resize 会被系统按混合 DPI 缩放
+        self.move(int(x), int(y))
+        self._win_x, self._win_y = float(int(x)), float(int(y))
+        self.setMinimumSize(0, 0)
+        self.setMaximumSize(16777215, 16777215)
+        self.setFixedSize(DOCK_WIN_W, DOCK_WIN_H)
+        self._main.use_strip_widget(edge, DOCK_WIN_W, DOCK_WIN_H)
+        self._dock_y = int(y) + DOCK_WIN_H // 2
 
     def _clamp(self, emit=True):
         """把窗口夹回屏幕内。只有真的移动了才发 position_changed（避免每次 partial 写盘）"""
-        if self.screen() is None:
+        scr = self._current_geom()
+        if scr is None:
             return
-        scr = self.screen().availableGeometry()
-        x = max(scr.left(), min(self.x(), scr.width() - self.width()))
-        y = max(scr.top(), min(self.y(), scr.height() - self.height()))
+        L, T = scr.left(), scr.top()
+        R = L + scr.width()
+        B = T + scr.height()
+        xmin, xmax = L, R - self.width()
+        ymin, ymax = T, B - self.height()
+        x = max(xmin, min(self.x(), xmax))
+        y = max(ymin, min(self.y(), ymax))
         if (x, y) != (self.x(), self.y()):
             self.move(x, y)
+            self._sync_pos()
             if emit:
                 self.position_changed.emit()
+
+    # ========== 弹性 / 磁吸 helpers ==========
+
+    @staticmethod
+    def _magnet_for(cx, cy, scr):
+        """球心到左右边缘的磁吸：返回 (strength 0..1, edge, pull_px)"""
+        T = scr.top()
+        B = T + scr.height()
+        if cy < T or cy > B:
+            return 0.0, None, 0.0
+        L = scr.left()
+        R = L + scr.width()
+        d_left = cx - L
+        d_right = R - cx
+        if d_left < SNAP_DIST and d_left <= d_right:
+            f = max(0.0, 1.0 - max(d_left, 0.0) / SNAP_DIST)
+            return f * f, "left", MAGNET_PULL * f * f
+        if d_right < SNAP_DIST:
+            f = max(0.0, 1.0 - max(d_right, 0.0) / SNAP_DIST)
+            return f * f, "right", MAGNET_PULL * f * f
+        return 0.0, None, 0.0
+
+    def _set_deform_target(self, target):
+        self._def_target = [float(v) for v in target]
+        if self._def_target != self._def_curr or any(abs(v) > 1e-4 for v in self._def_vel):
+            self._def_active = True
+            self._ensure_anim()
+
+    def _reset_deform(self):
+        self._def_curr = [0.0, 0.0, 1.0, 1.0]
+        self._def_target = [0.0, 0.0, 1.0, 1.0]
+        self._def_vel = [0.0, 0.0, 0.0, 0.0]
+        self._def_active = False
+        self._magnet_strength = 0.0
+        self._magnet_edge = None
+        if hasattr(self, "_main"):
+            self._main.set_deform(0.0, 0.0, 1.0, 1.0)
+            self._main.set_magnet(0.0, None)
+
+    def _update_drag_deform(self, vx, vy, magnet_strength, magnet_edge):
+        self._magnet_strength = magnet_strength
+        self._magnet_edge = magnet_edge
+        speed = math.hypot(vx, vy)
+        s = min(1.0, speed / 1500.0)
+        if s < 0.04:
+            target = [0.0, 0.0, 1.0, 1.0]
+        elif abs(vx) >= abs(vy):
+            sign = 1.0 if vx > 0 else -1.0
+            # 沿运动方向拉长、垂直方向压扁（果冻体积感），配欠阻尼弹簧会来回弹
+            target = [-sign * 2.5 * s, 0.0, 1.0 + 0.14 * s, 1.0 - 0.08 * s]
+        else:
+            sign = 1.0 if vy > 0 else -1.0
+            target = [0.0, -sign * 2.5 * s, 1.0 - 0.08 * s, 1.0 + 0.14 * s]
+        self._last_move_time = time.perf_counter()
+        self._set_deform_target(target)
+        if self._main.paint_mode == "ball":
+            self._main.set_magnet(magnet_strength, magnet_edge)
+
+    def _pickup_jelly(self):
+        """按住自由小球：给形变弹簧一个短促初速度，产生果冻般的“弹一下”"""
+        self._def_target = [0.0, 0.0, 1.0, 1.0]
+        self._def_vel[2] += JELLY_PICKUP_V
+        self._def_vel[3] -= JELLY_PICKUP_V
+        self._def_active = True
+        self._ensure_anim()
+
+    # ========== 动画引擎 ==========
+
+    def _ensure_anim(self):
+        if not self._anim_timer.isActive():
+            self._anim_clock.restart()
+            self._anim_timer.start()
+
+    def _anim_tick(self):
+        dt = self._anim_clock.restart() / 1000.0
+        dt = min(max(dt, 0.001), 0.032)
+        active = False
+
+        if self._dock_anim is not None:
+            a = self._dock_anim
+            a["t"], a["v"] = _spring_step(
+                a["t"], a["v"], 1.0, SPRING_K_MORPH, SPRING_C_MORPH, dt)
+            if abs(a["t"] - 1.0) < 0.006 and abs(a["v"]) < 0.05:
+                self._finish_dock_anim()
+            else:
+                self._apply_dock_anim_frame(a["t"])
+                active = True
+        elif self._sp_active:
+            for i in (0, 1):
+                self._sp_pos[i], self._sp_vel[i] = _spring_step(
+                    self._sp_pos[i], self._sp_vel[i], self._sp_target[i],
+                    SPRING_K_POS, SPRING_C_POS, dt)
+            if (all(abs(self._sp_pos[i] - self._sp_target[i]) < 0.3 and
+                    abs(self._sp_vel[i]) < 2.5 for i in (0, 1))):
+                self._finish_pos_spring()
+            else:
+                x = int(round(self._sp_pos[0]))
+                y = int(round(self._sp_pos[1]))
+                if (x, y) != (self.x(), self.y()):
+                    self.move(x, y)
+                self._win_x, self._win_y = float(x), float(y)
+                active = True
+
+        if self._hover_active:
+            self._hover_t, self._hover_v = _spring_step(
+                self._hover_t, self._hover_v, self._hover_target,
+                SPRING_K_HOVER, SPRING_C_HOVER, dt)
+            if abs(self._hover_t - self._hover_target) < 0.008 and abs(self._hover_v) < 0.05:
+                self._hover_t = self._hover_target
+                self._hover_v = 0.0
+                self._hover_active = False
+            else:
+                active = True
+            if self._main.paint_mode == "strip":
+                self._main.set_strip_hover(self._hover_t)
+
+        if self._def_active:
+            # 拖拽停手 60ms 后形变自动回正
+            if self._drag_mode is None or (time.perf_counter() - self._last_move_time) > 0.06:
+                self._def_target = [0.0, 0.0, 1.0, 1.0]
+            settled = True
+            for i in range(4):
+                self._def_curr[i], self._def_vel[i] = _spring_step(
+                    self._def_curr[i], self._def_vel[i], self._def_target[i],
+                    SPRING_K_DEFORM, SPRING_C_DEFORM, dt)
+                if (abs(self._def_curr[i] - self._def_target[i]) >= 0.01 or
+                        abs(self._def_vel[i]) >= 0.05):
+                    settled = False
+            if settled:
+                self._def_curr = list(self._def_target)
+                self._def_vel = [0.0, 0.0, 0.0, 0.0]
+                self._def_active = False
+            else:
+                active = True
+            self._main.set_deform(*self._def_curr)
+
+        if not active:
+            self._anim_timer.stop()
+
+    def _finish_animation_now(self, emit=True):
+        """立即收尾所有动画（用户按下/文字到达时调用）"""
+        if self._dock_anim is not None:
+            self._finish_dock_anim(emit=emit)
+        if self._sp_active:
+            if not emit:
+                self._pending_emit = False
+            self._finish_pos_spring()
+        if self._hover_active:
+            self._hover_t = self._hover_target
+            self._hover_v = 0.0
+            self._hover_active = False
+            if self._main.paint_mode == "strip":
+                self._main.set_strip_hover(self._hover_t)
+        if self._def_active:
+            self._def_curr = list(self._def_target)
+            self._def_vel = [0.0, 0.0, 0.0, 0.0]
+            self._def_active = False
+            self._main.set_deform(*self._def_curr)
+        self._anim_timer.stop()
+
+    def _finish_pos_spring(self):
+        self._sp_active = False
+        tx = int(round(self._sp_target[0]))
+        ty = int(round(self._sp_target[1]))
+        self.move(tx, ty)
+        self._win_x, self._win_y = float(tx), float(ty)
+        self._sp_vel = [0.0, 0.0]
+        if self._pending_emit:
+            self._pending_emit = False
+            self.position_changed.emit()
+
+    # ---- 停靠 / 展开形变动画 ----
+
+    def _start_dock(self, edge, scr_obj):
+        """自由圆球 → 贴边窄条（窗口矩形 + 形状参数弹簧过渡）"""
+        scr = scr_obj.availableGeometry()
+        L, T = scr.left(), scr.top()
+        R = L + scr.width()
+        B = T + scr.height()
+        w0, h0 = float(self.width()), float(self.height())
+        x0, y0 = float(self.x()), float(self.y())
+        # 起始形状（屏幕坐标）：当前圆球（含形变偏移）
+        dx, dy, sx, sy = self._def_curr
+        sw0 = (BALL_R * 2.0) * sx
+        sh0 = (BALL_R * 2.0) * sy
+        cx0 = x0 + w0 / 2.0 + dx
+        cy0 = y0 + h0 / 2.0 + dy
+        start_shape = [cx0 - sw0 / 2.0, cy0 - sh0 / 2.0, sw0, sh0, min(sw0, sh0) / 2.0]
+        # 目标窗口：贴边、纵向锚定当前球心
+        ball_cy = y0 + 44.0
+        ey = ball_cy - DOCK_WIN_H / 2.0
+        ey = float(int(round(max(T, min(ey, B - DOCK_WIN_H)))))
+        ex = float(L) if edge == "left" else float(R - DOCK_WIN_W)
+        end_rect = [ex, ey, float(DOCK_WIN_W), float(DOCK_WIN_H)]
+        # 目标形状（屏幕坐标）：贴边窄条
+        sx1 = float(L) if edge == "left" else float(R - DOCK_STRIP_W)
+        sy1 = ey + (DOCK_WIN_H - DOCK_STRIP_H) / 2.0
+        end_shape = [sx1, sy1, DOCK_STRIP_W, DOCK_STRIP_H, DOCK_STRIP_W / 2.0]
+
+        self._dock_edge = edge
+        self._dock_screen = scr_obj.name()
+        self._dock_y = int(ey) + DOCK_WIN_H // 2
+        self._docked = False
+        self._hover_t = 0.0
+        self._hover_v = 0.0
+        self._hover_target = 0.0
+        self._hover_active = False
+        self._sp_active = False
+        self._pending_emit = False
+        self._sp_vel = [0.0, 0.0]
+        self._reset_deform()
+        self._main.use_blob_widget(int(w0), int(h0))
+        self.setMinimumSize(0, 0)
+        self.setMaximumSize(16777215, 16777215)
+        self._dock_anim = {
+            "kind": "dock", "edge": edge,
+            "start": [x0, y0, w0, h0], "end": end_rect,
+            "start_shape": start_shape, "end_shape": end_shape,
+            "t": 0.0, "v": 0.0, "emit": True,
+        }
+        self._apply_dock_anim_frame(0.0)
+        self._ensure_anim()
+
+    def _start_undock(self, scr):
+        """贴边窄条 → 自由圆球（点击展开）"""
+        edge = self._dock_edge
+        if edge not in ("left", "right"):
+            return
+        L, T = scr.left(), scr.top()
+        R = L + scr.width()
+        B = T + scr.height()
+        w0, h0 = float(self.width()), float(self.height())
+        x0, y0 = float(self.x()), float(self.y())
+        strip_w = DOCK_STRIP_W + (DOCK_STRIP_HOVER_W - DOCK_STRIP_W) * _clampf(self._hover_t, 0.0, 1.0)
+        # 锚定当前可见窄条中心
+        if edge == "right":
+            cx_screen = x0 + w0 - strip_w / 2.0
+            start_sx = x0 + w0 - strip_w
+        else:
+            cx_screen = x0 + strip_w / 2.0
+            start_sx = x0
+        cy_screen = y0 + h0 / 2.0
+        tx = int(round(cx_screen - 44.0))
+        ty = int(round(cy_screen - 44.0))
+        tx = max(L, min(tx, R - 88))
+        ty = max(T, min(ty, B - 88))
+        start_shape = [start_sx, y0 + (h0 - DOCK_STRIP_H) / 2.0,
+                       strip_w, DOCK_STRIP_H, strip_w / 2.0]
+        end_shape = [tx + 24.0, ty + 24.0, 40.0, 40.0, 20.0]
+        self._docked = False
+        self._hover_t = 0.0
+        self._hover_v = 0.0
+        self._hover_target = 0.0
+        self._hover_active = False
+        self._sp_active = False
+        self._pending_emit = False
+        self._sp_vel = [0.0, 0.0]
+        self._reset_deform()
+        self._main.use_blob_widget(int(w0), int(h0))
+        self.setMinimumSize(0, 0)
+        self.setMaximumSize(16777215, 16777215)
+        self._dock_anim = {
+            "kind": "undock", "edge": edge,
+            "start": [x0, y0, w0, h0],
+            "end": [float(tx), float(ty), 88.0, 88.0],
+            "start_shape": start_shape, "end_shape": end_shape,
+            "t": 0.0, "v": 0.0, "emit": True,
+        }
+        self._apply_dock_anim_frame(0.0)
+        self._ensure_anim()
+
+    def _apply_dock_anim_frame(self, t):
+        a = self._dock_anim
+        if a is None:
+            return
+        # 位置/尺寸不允许过冲（避免窗口飞出屏幕），形状尺寸允许弹簧过冲产生“果冻”回弹
+        tg = min(t, 1.0)
+        x = _lerp(a["start"][0], a["end"][0], tg)
+        y = _lerp(a["start"][1], a["end"][1], tg)
+        w = _lerp(a["start"][2], a["end"][2], tg)
+        h = _lerp(a["start"][3], a["end"][3], tg)
+        iw = max(1, int(round(w)))
+        ih = max(1, int(round(h)))
+        ix = int(round(x))
+        iy = int(round(y))
+        self.setGeometry(ix, iy, iw, ih)
+        self._win_x, self._win_y = float(ix), float(iy)
+        self._main.setGeometry(0, 0, iw, ih)
+        s0 = a["start_shape"]
+        s1 = a["end_shape"]
+        # 形状以屏幕坐标插值，再换算到窗口内坐标
+        sx = _lerp(s0[0], s1[0], tg) - ix
+        sy = _lerp(s0[1], s1[1], tg) - iy
+        sw = max(1.0, _lerp(s0[2], s1[2], t))
+        sh = max(1.0, _lerp(s0[3], s1[3], t))
+        sr = max(0.5, _lerp(s0[4], s1[4], t))
+        self._main.set_blob_rect(sx, sy, sw, sh, sr)
+
+    def _finish_dock_anim(self, emit=True):
+        a = self._dock_anim
+        if a is None:
+            return
+        self._dock_anim = None
+        self._reset_deform()
+        self._main.reset_visual()
+        ex = int(round(a["end"][0]))
+        ey = int(round(a["end"][1]))
+        if a["kind"] == "dock":
+            edge = a["edge"]
+            self.setMinimumSize(0, 0)
+            self.setMaximumSize(16777215, 16777215)
+            self.setFixedSize(DOCK_WIN_W, DOCK_WIN_H)
+            self.move(ex, ey)
+            self._win_x, self._win_y = float(ex), float(ey)
+            self._docked = True
+            self._hover_t = 0.0
+            self._hover_v = 0.0
+            self._hover_target = 0.0
+            self._hover_active = False
+            self._main.use_strip_widget(edge, DOCK_WIN_W, DOCK_WIN_H)
+            self._dock_y = ey + DOCK_WIN_H // 2
+        else:
+            self._dock_edge = None
+            self._dock_y = -1
+            self._dock_screen = ""
+            self._docked = False
+            self._hover_t = 0.0
+            self._hover_v = 0.0
+            self._hover_target = 0.0
+            self._hover_active = False
+            self._layout_key = None
+            self._pos_small()
+            self.move(ex, ey)
+            self._win_x, self._win_y = float(ex), float(ey)
+        if emit and a.get("emit", True):
+            self.position_changed.emit()
 
     # ========== 置顶看护 ==========
 
@@ -617,35 +1270,250 @@ class FloatingBallWindow(QWidget):
 
     # ========== events (drag on main ball only) ==========
 
+    def _on_strip_hover(self, inside):
+        """鼠标进入/离开贴边窄条：弹性变宽/恢复（含停靠+文字展开态）"""
+        if self._main.paint_mode != "strip" or self._dock_anim is not None:
+            return
+        self._hover_target = 1.0 if inside else 0.0
+        self._hover_active = True
+        self._ensure_anim()
+
     def mousePressEvent(self, e):
         if self._editing:
             self._end_edit(commit=True)
-        if e.button() == Qt.LeftButton:
-            self._drag = True
-            self._did_drag = False
-            self._drag_pt = e.globalPos()
+        if e.button() != Qt.LeftButton:
+            return
+        if self._dock_anim is not None or self._sp_active:
+            self._finish_animation_now(emit=True)
+        self._sync_pos()
+        self._drag_pt = e.globalPos()
+        self._press_pos = e.globalPos()
+        self._did_drag = False
+        self._drag_vx = 0.0
+        self._drag_vy = 0.0
+        self._move_clock.restart()
+        if self._dock_edge and self._docked:
+            self._drag_mode = "strip"
+            self._strip_base = [self.x(), self.y()]
+            self._strip_moved = 0.0
+        else:
+            self._drag_mode = "free"
+            self._drag_raw = [float(self.x()), float(self.y())]
+            self._pickup_jelly()
 
     def mouseMoveEvent(self, e):
-        if not self._drag:
+        mode = self._drag_mode
+        if mode is None:
             return
-        delta = e.globalPos() - self._drag_pt
-        if delta.manhattanLength() > CLICK:
-            self.move(self.pos() + delta)
+        gpos = e.globalPos()
+        if mode == "strip":
+            self._move_strip_drag(gpos)
+            return
+
+        delta = gpos - self._drag_pt
+        if not self._did_drag:
+            if delta.manhattanLength() <= CLICK:
+                return
             self._did_drag = True
-            self._drag_pt = e.globalPos()
-            # 拖动时实时更新布局（四象限自适应翻转；未变象限时 _relayout 直接返回）
-            if self._has_text:
+            # 停靠+文字展开态开始拖动：解除停靠并切回标准四象限布局；
+            # 重新定位窗口补偿两种布局的锚点差，保证锚点屏幕坐标不跳。
+            if self._has_text and self._dock_edge:
+                if self._main.paint_mode == "strip":
+                    # 停靠展开态显示的是贴边窄条：锚点取可见窄条中心
+                    if self._main._edge == "right":
+                        ball_cx = (self.x() + self._main.x() + self._main.width()
+                                   - DOCK_STRIP_W / 2.0)
+                    else:
+                        ball_cx = (self.x() + self._main.x() + DOCK_STRIP_W / 2.0)
+                    ball_cy = self.y() + self._main.y() + self._main.height() / 2.0
+                else:
+                    ball_cx = self.x() + self._main.x() + self._main.width() / 2.0
+                    ball_cy = self.y() + self._main.y() + self._main.height() / 2.0
+                self._dock_edge = None
+                self._dock_y = -1
+                self._dock_screen = ""
+                self._layout_key = None
                 self._relayout()
+                off_x = self._main.x() + self._main.width() / 2.0
+                off_y = self._main.y() + self._main.height() / 2.0
+                nx = int(round(ball_cx - off_x))
+                ny = int(round(ball_cy - off_y))
+                self.move(nx, ny)
+                self._win_x, self._win_y = float(nx), float(ny)
+                self._drag_raw = [float(nx), float(ny)]
+        self._drag_raw[0] += delta.x()
+        self._drag_raw[1] += delta.y()
+        self._drag_pt = gpos
+        dt = max(0.004, self._move_clock.restart() / 1000.0)
+        vx = delta.x() / dt
+        vy = delta.y() / dt
+        self._drag_vx = 0.5 * self._drag_vx + 0.5 * vx
+        self._drag_vy = 0.5 * self._drag_vy + 0.5 * vy
+
+        nx, ny = self._drag_raw
+        if not self._has_text:
+            scr = self._screen_geom_at(nx + 44.0, ny + 44.0)
+            strength, edge, pull = self._magnet_for(nx + 44.0, ny + 44.0, scr)
+            if edge == "left":
+                nx -= pull
+            elif edge == "right":
+                nx += pull
+            self._update_drag_deform(self._drag_vx, self._drag_vy, strength, edge)
+        else:
+            self._update_drag_deform(self._drag_vx, self._drag_vy, 0.0, None)
+
+        x = int(round(nx))
+        y = int(round(ny))
+        if (x, y) != (self.x(), self.y()):
+            self.move(x, y)
+        self._win_x, self._win_y = float(x), float(y)
+        if self._has_text:
+            self._relayout()
+
+    def _move_strip_drag(self, gpos):
+        """贴边窄条按住拖动：橡皮筋拉扯，超过阈值剥离"""
+        edge = self._dock_edge
+        delta = gpos - self._press_pos
+        pull = (-delta.x()) if edge == "right" else delta.x()
+        if pull < 0.0:
+            pull = 0.0
+        if pull > PEEL_DIST:
+            self._peel_to_free(gpos)
+            return
+        move_len = max(pull, float(abs(delta.y())))
+        if move_len > self._strip_moved:
+            self._strip_moved = move_len
+        # 橡皮筋：只跟 30%
+        rub = int(round(pull * 0.3))
+        bx, by = self._strip_base
+        nx = bx - rub if edge == "right" else bx + rub
+        ny = by
+        if (nx, ny) != (self.x(), self.y()):
+            self.move(nx, ny)
+            self._win_x, self._win_y = float(nx), float(ny)
+        s = min(1.0, pull / PEEL_DIST)
+        self._main.set_strip_peel(s)
+
+    def _peel_to_free(self, gpos):
+        """窄条被拉离边缘超过阈值 → 剥离成自由圆球继续拖"""
+        edge = self._dock_edge
+        wx, wy = self.x(), self.y()
+        if edge == "right":
+            cx = wx + DOCK_WIN_W - DOCK_STRIP_W / 2.0
+        else:
+            cx = wx + DOCK_STRIP_W / 2.0
+        cy = wy + DOCK_WIN_H / 2.0
+        self._dock_edge = None
+        self._dock_y = -1
+        self._dock_screen = ""
+        self._docked = False
+        self._hover_t = 0.0
+        self._hover_v = 0.0
+        self._hover_target = 0.0
+        self._hover_active = False
+        self._main.set_strip_peel(0.0)
+        self._pos_small()
+        nx = int(round(cx - 44.0))
+        ny = int(round(cy - 44.0))
+        self.move(nx, ny)
+        self._win_x, self._win_y = float(nx), float(ny)
+        self._drag_mode = "free"
+        self._did_drag = True
+        self._drag_pt = gpos
+        self._press_pos = gpos
+        self._drag_raw = [float(nx), float(ny)]
+        self._move_clock.restart()
+        self._drag_vx = 0.0
+        self._drag_vy = 0.0
+        self._magnet_strength = 0.0
+        self._magnet_edge = None
+        self._reset_deform()
 
     def mouseReleaseEvent(self, e):
-        if e.button() == Qt.LeftButton and self._drag:
-            self._drag = False
-            if self._did_drag:
-                self._did_drag = False
-                self._clamp(emit=False)
-                if self._has_text:
-                    self._relayout()
-                self.position_changed.emit()
+        if e.button() != Qt.LeftButton:
+            return
+        mode = self._drag_mode
+        if mode is None:
+            return
+        self._drag_mode = None
+        if mode == "strip":
+            self._main.set_strip_peel(0.0)
+            if self._strip_moved < CLICK:
+                # 点击 → 展开为自由圆球
+                self._strip_moved = 0.0
+                self._on_strip_click()
+            else:
+                # 5~20px 橡皮筋松手 → 弹回停靠位置
+                self._strip_moved = 0.0
+                self._snap_back_to_dock()
+            self._did_drag = False
+            return
+
+        self._set_deform_target([0.0, 0.0, 1.0, 1.0])
+        self._magnet_strength = 0.0
+        self._magnet_edge = None
+        self._main.set_magnet(0.0, None)
+        if not self._did_drag:
+            self._did_drag = False
+            return
+        self._did_drag = False
+        if self._has_text:
+            # 文字展开态：保持旧行为（立即夹取 + 重排 + 通知保存一次）
+            self._clamp(emit=False)
+            self._relayout()
+            self.position_changed.emit()
+            return
+
+        # 无文字自由圆球松手：吸附判定
+        x, y = self._win_x, self._win_y
+        cx, cy = x + 44.0, y + 44.0
+        scr_obj = self._screen_obj_at(cx, cy)
+        scr = scr_obj.availableGeometry() if scr_obj is not None else QRect(0, 0, 1920, 1080)
+        strength, edge, _ = self._magnet_for(cx, cy, scr)
+        if edge is not None:
+            self._start_dock(edge, scr_obj)
+            return
+        # 夹回可用区域
+        L, T = scr.left(), scr.top()
+        R = L + scr.width()
+        B = T + scr.height()
+        w, h = self.width(), self.height()
+        tx = int(round(max(L, min(x, R - w))))
+        ty = int(round(max(T, min(y, B - h))))
+        # 携带少量速度产生轻微滑行回弹（过冲 ≤4px）
+        vx = _clampf(self._drag_vx * 0.2, -CARRY_VEL_MAX, CARRY_VEL_MAX)
+        vy = _clampf(self._drag_vy * 0.2, -CARRY_VEL_MAX, CARRY_VEL_MAX)
+        if (tx, ty) == (self.x(), self.y()) and abs(vx) < 1.0 and abs(vy) < 1.0:
+            self._win_x, self._win_y = float(tx), float(ty)
+            self.position_changed.emit()
+        else:
+            self._sp_pos = [x, y]
+            self._sp_vel = [vx, vy]
+            self._sp_target = [float(tx), float(ty)]
+            self._sp_active = True
+            self._pending_emit = True
+            self._ensure_anim()
+
+    def _snap_back_to_dock(self):
+        """窄条橡皮筋松手：弹簧回贴到原位"""
+        bx, by = self._strip_base
+        if (self.x(), self.y()) == (bx, by):
+            return
+        self._sp_pos = [self._win_x, self._win_y]
+        self._sp_vel = [0.0, 0.0]
+        self._sp_target = [float(bx), float(by)]
+        self._sp_active = True
+        self._pending_emit = False
+        self._ensure_anim()
+
+    def _on_strip_click(self):
+        """单击贴边窄条：弹性展开回自由圆球"""
+        if not (self._dock_edge and self._docked):
+            return
+        scr_obj = self._screen_obj_for_dock()
+        if scr_obj is None:
+            return
+        self._start_undock(scr_obj.availableGeometry())
 
     # ========== handlers ==========
 
@@ -795,10 +1663,82 @@ class _Ball(QWidget):
         self._hovered = False
         self._pressed = False
         self._connected = False
+        # 绘制模式：ball(自由圆球) | strip(贴边窄条) | blob(停靠/剥离过渡形变)
+        self.paint_mode = "ball"
+        self._edge = "right"
+        self._hover_t = 0.0
+        self._peel = 0.0
+        self._blob = (0.0, 0.0, 40.0, 40.0, 20.0)
+        self._deform = (0.0, 0.0, 1.0, 1.0)
+        self._magnet = 0.0
+        self._magnet_edge = None
         self.setFixedSize(56, 56)  # BALL_R*2 + shadow margin
         self.setCursor(Qt.PointingHandCursor)
         self.setMouseTracking(True)
         self.setAttribute(Qt.WA_TransparentForMouseEvents, False)
+
+    # ---- 形态切换 ----
+
+    def use_free_widget(self):
+        self.paint_mode = "ball"
+        self._deform = (0.0, 0.0, 1.0, 1.0)
+        self._magnet = 0.0
+        self._magnet_edge = None
+        self._peel = 0.0
+        self.setFixedSize(56, 56)
+        self.update()
+
+    def use_strip_widget(self, edge, win_w, win_h):
+        self.paint_mode = "strip"
+        self._edge = edge
+        self._peel = 0.0
+        self._deform = (0.0, 0.0, 1.0, 1.0)
+        self._magnet = 0.0
+        self._magnet_edge = None
+        self.setFixedSize(win_w, win_h)
+        self.move(0, 0)
+        self.update()
+
+    def use_blob_widget(self, w, h):
+        self.paint_mode = "blob"
+        self.setMinimumSize(0, 0)
+        self.setMaximumSize(16777215, 16777215)
+        self.setGeometry(0, 0, w, h)
+
+    def set_blob_rect(self, x, y, w, h, r):
+        self._blob = (x, y, w, h, r)
+        self.update()
+
+    def reset_visual(self):
+        self._deform = (0.0, 0.0, 1.0, 1.0)
+        self._magnet = 0.0
+        self._magnet_edge = None
+        self._peel = 0.0
+        self._hover_t = 0.0
+        self.update()
+
+    def set_deform(self, dx, dy, sx, sy):
+        self._deform = (dx, dy, sx, sy)
+        if self.paint_mode == "ball":
+            self.update()
+
+    def set_magnet(self, strength, edge):
+        self._magnet = strength
+        self._magnet_edge = edge
+        if self.paint_mode == "ball":
+            self.update()
+
+    def set_strip_hover(self, t):
+        self._hover_t = t
+        if self.paint_mode == "strip":
+            self.update()
+
+    def set_strip_peel(self, s):
+        self._peel = s
+        if self.paint_mode == "strip":
+            self.update()
+
+    # ---- 原有接口 ----
 
     def mouseDoubleClickEvent(self, event):
         """双击小球 → 通知父窗口触发重连"""
@@ -827,39 +1767,56 @@ class _Ball(QWidget):
     def enterEvent(self, e):
         self._hovered = True
         self.update()
+        parent = self.parent()
+        if parent is not None and hasattr(parent, "_on_strip_hover"):
+            parent._on_strip_hover(True)
         super().enterEvent(e)
 
     def leaveEvent(self, e):
         self._hovered = False
         self.update()
+        parent = self.parent()
+        if parent is not None and hasattr(parent, "_on_strip_hover"):
+            parent._on_strip_hover(False)
         super().leaveEvent(e)
 
-    def paintEvent(self, event):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        r = BALL_R
-        cx = cy = r
+    # ---- 绘制 ----
 
-        # body: radial gradient (hover only darkens color, no scale)
-        base = self._color.darker(110) if self._hovered else self._color
-        grad = QRadialGradient(cx - r//3, cy - r//3, r)
-        grad.setColorAt(0, QColor(min(255, base.red()+40), min(255, base.green()+40),
-                                   min(255, base.blue()+40), base.alpha()))
+    def _paint_body_ball(self, p, base, border):
+        w, h = self.width(), self.height()
+        dx, dy, sx, sy = self._deform
+        if self._magnet > 0.0 and self._magnet_edge:
+            m = self._magnet
+            sx *= 1.0 + 0.07 * m
+            sy *= 1.0 - 0.03 * m
+        cx = w / 2.0 + dx
+        cy = h / 2.0 + dy
+        # 限制在控件范围内（拖拽形变 + 磁吸叠加时也不被裁切）
+        rx = max(1.0, min(BALL_R * sx, w / 2.0 - abs(dx)))
+        ry = max(1.0, min(BALL_R * sy, h / 2.0 - abs(dy)))
+        rect = QRectF(cx - rx, cy - ry, rx * 2.0, ry * 2.0)
+
+        # 磁吸提示：轻微外发光
+        if self._magnet > 0.02:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(255, 255, 255, int(45 * self._magnet)))
+            p.drawEllipse(rect.adjusted(-2, -2, 2, 2))
+
+        grad = QRadialGradient(cx - rx / 3.0, cy - ry / 3.0, max(rx, ry))
+        grad.setColorAt(0, QColor(min(255, base.red() + 40), min(255, base.green() + 40),
+                                  min(255, base.blue() + 40), base.alpha()))
         grad.setColorAt(0.8, base)
-        grad.setColorAt(1, QColor(base.red()-20, base.green()-20, base.blue()-20, base.alpha()))
+        grad.setColorAt(1, QColor(base.red() - 20, base.green() - 20, base.blue() - 20, base.alpha()))
         p.setBrush(grad)
-        border = self._border if self._border else QColor(base.red()-30, base.green()-30, base.blue()-30, base.alpha())
         p.setPen(QPen(border, 1))
-        off = (self.width() - r * 2) // 2
-        p.drawEllipse(off, off, r * 2, r * 2)
+        p.drawEllipse(rect)
 
-        # highlight
-        hl = QRadialGradient(cx - r//3, cy - r//3, r//2)
+        hl = QRadialGradient(cx - rx / 3.0, cy - ry / 3.0, max(1.0, min(rx, ry) * 0.5))
         hl.setColorAt(0, QColor(255, 255, 255, 60))
         hl.setColorAt(1, QColor(255, 255, 255, 0))
         p.setBrush(hl)
         p.setPen(Qt.NoPen)
-        p.drawEllipse(off, off, r * 2, r * 2)
+        p.drawEllipse(rect)
 
         # text
         if self._text:
@@ -874,10 +1831,70 @@ class _Ball(QWidget):
         # BLE connected indicator: green dot at ball center
         if self._connected:
             s = 8
-            cx2, cy2 = self.width() // 2, self.height() // 2
+            cx2, cy2 = w // 2, h // 2
             p.setBrush(QColor(0, 200, 0, 220))
             p.setPen(Qt.NoPen)
-            p.drawEllipse(cx2 - s // 2, cy2 - s // 2, s, s)
+            p.drawEllipse(QRectF(cx2 - s / 2.0, cy2 - s / 2.0, s, s))
+
+    def _paint_rounded_body(self, p, rect, rad, base, border):
+        cx, cy = rect.center().x(), rect.center().y()
+        rw, rh = rect.width(), rect.height()
+        grad = QRadialGradient(cx - rw * 0.17, cy - rh * 0.17, max(1.0, max(rw, rh) * 0.55))
+        grad.setColorAt(0, QColor(min(255, base.red() + 40), min(255, base.green() + 40),
+                                  min(255, base.blue() + 40), base.alpha()))
+        grad.setColorAt(0.8, base)
+        grad.setColorAt(1, QColor(base.red() - 20, base.green() - 20, base.blue() - 20, base.alpha()))
+        p.setBrush(grad)
+        p.setPen(QPen(border, 1))
+        p.drawRoundedRect(rect, rad, rad)
+        hl = QRadialGradient(cx - rw * 0.15, cy - rh * 0.15,
+                             max(1.0, min(rw, rh) * 0.5))
+        hl.setColorAt(0, QColor(255, 255, 255, 60))
+        hl.setColorAt(1, QColor(255, 255, 255, 0))
+        p.setBrush(hl)
+        p.setPen(Qt.NoPen)
+        p.drawRoundedRect(rect, rad, rad)
+
+    def _paint_body_strip(self, p, base, border):
+        ww, wh = self.width(), self.height()
+        strip_w = (DOCK_STRIP_W
+                   + (DOCK_STRIP_HOVER_W - DOCK_STRIP_W) * _clampf(self._hover_t, 0.0, 1.05)
+                   + 5.0 * self._peel)
+        strip_w = min(max(2.0, strip_w), float(ww))
+        strip_h = min(DOCK_STRIP_H, float(wh))
+        sx = (ww - strip_w) if self._edge == "right" else 0.0
+        sy = (wh - strip_h) / 2.0
+        rect = QRectF(sx, sy, strip_w, strip_h)
+        rad = strip_w / 2.0
+        self._paint_rounded_body(p, rect, rad, base, border)
+        if self._connected:
+            s = min(4.5, strip_w * 0.48)
+            ccx = rect.center().x()
+            ccy = rect.center().y() + strip_h * 0.24
+            p.setBrush(QColor(0, 200, 0, 220))
+            p.setPen(Qt.NoPen)
+            p.drawEllipse(QRectF(ccx - s / 2.0, ccy - s / 2.0, s, s))
+
+    def _paint_body_blob(self, p, base, border):
+        x, y, w, h, r = self._blob
+        w = max(1.0, w)
+        h = max(1.0, h)
+        r = max(0.5, min(r, min(w, h) / 2.0))
+        self._paint_rounded_body(p, QRectF(x, y, w, h), r, base, border)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        # body: radial gradient (hover only darkens color, no scale)
+        base = self._color.darker(110) if self._hovered else self._color
+        border = (self._border if self._border else
+                  QColor(base.red() - 30, base.green() - 30, base.blue() - 30, base.alpha()))
+        if self.paint_mode == "strip":
+            self._paint_body_strip(p, base, border)
+        elif self.paint_mode == "blob":
+            self._paint_body_blob(p, base, border)
+        else:
+            self._paint_body_ball(p, base, border)
 
 
 class _FuncBtn(QPushButton):

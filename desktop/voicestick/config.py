@@ -59,6 +59,10 @@ class AppConfig:
     # 悬浮球位置
     floatball_x: int = -1
     floatball_y: int = -1
+    # 贴边停靠状态（旧配置没有这些字段时默认未停靠）
+    floatball_dock_edge: str = ""       # "" | "left" | "right"
+    floatball_dock_y: int = -1          # 窄条中心的屏幕 y 坐标
+    floatball_dock_screen: str = ""     # 停靠所在屏幕名（QScreen.name()）
 
     CONFIG_PATH = Path.home() / ".voicestick" / "config.json"
 
