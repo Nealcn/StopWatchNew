@@ -37,6 +37,7 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QFont
 
 from voicestick.app import VoiceStickApp
+from voicestick.single_instance import SingleInstanceGuard, notify_already_running
 
 
 def _warmup_text_render():
@@ -82,19 +83,30 @@ def main():
     app.setApplicationName("Voice Cube")
     app.setQuitOnLastWindowClosed(False)  # 托盘常驻
 
-    # 设置中文字体
-    font = QFont("Microsoft YaHei", 9)
-    app.setFont(font)
+    # 单实例保护：同一台电脑只允许一个客户端运行
+    # （必须在创建托盘/悬浮球/BLE 连接之前，否则第二个实例会抢蓝牙、出现两个悬浮球）
+    guard = SingleInstanceGuard()
+    if not guard.acquire():
+        logging.info("Voice Cube 已在运行，本次启动退出")
+        notify_already_running()
+        return 0
 
-    # 启动前预热文本渲染（把一次性冷启动开销留在启动阶段）
-    _warmup_text_render()
+    try:
+        # 设置中文字体
+        font = QFont("Microsoft YaHei", 9)
+        app.setFont(font)
 
-    # 启动
-    vs = VoiceStickApp(app)
-    vs.start()
+        # 启动前预热文本渲染（把一次性冷启动开销留在启动阶段）
+        _warmup_text_render()
 
-    sys.exit(app.exec_())
+        # 启动
+        vs = VoiceStickApp(app)
+        vs.start()
+
+        return app.exec_()
+    finally:
+        guard.release()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
