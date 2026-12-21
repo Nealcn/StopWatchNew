@@ -112,6 +112,40 @@ def _clampf(v, lo, hi):
     return lo if v < lo else (hi if v > hi else v)
 
 
+def _dock_win_size(edge):
+    """停靠态窗口尺寸（含透明命中区）：左右为竖条 24x96，上下为横条 96x24。"""
+    if edge in ("top", "bottom"):
+        return DOCK_WIN_H, DOCK_WIN_W
+    return DOCK_WIN_W, DOCK_WIN_H
+
+
+def _strip_size(edge, hover_t=0.0, peel=0.0):
+    """可见窄条尺寸：thickness 沿垂直边缘方向随悬停/剥离变化，长度沿边缘方向固定 72。"""
+    thick = (DOCK_STRIP_W
+             + (DOCK_STRIP_HOVER_W - DOCK_STRIP_W) * _clampf(hover_t, 0.0, 1.05)
+             + 5.0 * peel)
+    thick = max(2.0, thick)
+    if edge in ("top", "bottom"):
+        return DOCK_STRIP_H, thick
+    return thick, DOCK_STRIP_H
+
+
+def _strip_rect(edge, ww, wh, hover_t=0.0, peel=0.0):
+    """可见窄条在给定窗口/控件内的矩形 (x, y, w, h)，紧贴对应边。"""
+    sw, sh = _strip_size(edge, hover_t, peel)
+    sw = min(sw, float(ww))
+    sh = min(sh, float(wh))
+    if edge == "left":
+        sx, sy = 0.0, (wh - sh) / 2.0
+    elif edge == "right":
+        sx, sy = ww - sw, (wh - sh) / 2.0
+    elif edge == "top":
+        sx, sy = (ww - sw) / 2.0, 0.0
+    else:  # bottom
+        sx, sy = (ww - sw) / 2.0, wh - sh
+    return sx, sy, sw, sh
+
+
 # Colors
 C_BALL1 = QColor(160, 220, 245, 200)
 C_BALL2 = QColor(135, 206, 235, 140)
@@ -235,8 +269,9 @@ class FloatingBallWindow(QWidget):
         self._partial_timer.timeout.connect(self._flush_pending_text)
 
         # ---- 停靠 / 弹性状态 ----
-        self._dock_edge = None          # None | "left" | "right"
-        self._dock_y = -1               # 窄条中心的屏幕 y 坐标
+        self._dock_edge = None          # None | "left" | "right" | "top" | "bottom"
+        self._dock_y = -1               # 左右停靠时窄条中心的屏幕 y 坐标
+        self._dock_x = -1               # 上下停靠时窄条中心的屏幕 x 坐标
         self._dock_screen = ""          # 停靠所在屏幕名
         self._docked = False            # 当前是否为贴边窄条形态（无文字）
         self._win_x = 0.0
@@ -364,11 +399,18 @@ class FloatingBallWindow(QWidget):
             return
         self._relayout()
 
-    def load_pos(self, x, y, dock_edge="", dock_y=-1, dock_screen=""):
+    def load_pos(self, x, y, dock_edge="", dock_y=-1, dock_screen="", dock_x=-1):
         self._saved_x, self._saved_y = x, y
-        edge = dock_edge if (dock_edge in ("left", "right") and dock_y >= 0) else None
+        # 注意：副屏坐标可能是负数（例如主屏左侧的屏幕 x<0、上方的屏幕 y<0），
+        # 这里只把未设置哨兵 -1 当非法，不能用 >=0 判断。
+        edge = None
+        if dock_edge in ("left", "right") and dock_y != -1:
+            edge = dock_edge
+        elif dock_edge in ("top", "bottom") and dock_x != -1:
+            edge = dock_edge
         self._dock_edge = edge
-        self._dock_y = dock_y if edge else -1
+        self._dock_y = dock_y if edge in ("left", "right") else -1
+        self._dock_x = dock_x if edge in ("top", "bottom") else -1
         self._dock_screen = dock_screen if edge else ""
         # 应用启动时在 show() 前调用：立即把位置/停靠形态恢复到窗口上
         if not self.isVisible():
@@ -378,11 +420,13 @@ class FloatingBallWindow(QWidget):
         return self.x(), self.y()
 
     def save_state(self):
-        """持久化状态：(x, y, 停靠边, 窄条中心 y, 停靠屏幕名)"""
+        """持久化状态：(x, y, 停靠边, 左右停靠中心 y, 停靠屏幕名, 上下停靠中心 x)"""
         if self._dock_edge:
-            return (self.x(), self.y(), self._dock_edge,
-                    int(self._dock_y), self._dock_screen)
-        return (self.x(), self.y(), "", -1, "")
+            dy = int(self._dock_y) if self._dock_edge in ("left", "right") else -1
+            dx = int(self._dock_x) if self._dock_edge in ("top", "bottom") else -1
+            return (self.x(), self.y(), self._dock_edge, dy,
+                    self._dock_screen, dx)
+        return (self.x(), self.y(), "", -1, "", -1)
 
     # ========== slots (main thread) ==========
 
@@ -579,9 +623,19 @@ class FloatingBallWindow(QWidget):
         if scr is None:
             return
         if self._dock_edge:
-            # 停靠+文字展开：水平方向固定朝屏幕内侧，竖向按锚点在中线哪边决定
-            right = self._dock_edge == "right"
-            bottom = self._dock_y > scr.top() + scr.height() // 2
+            # 停靠+文字展开：左右停靠时面板朝屏幕内侧，上下排布在进入展开态时确定，
+            # 之后沿边滑动/新文字刷新时保持不变，避免面板翻面或球跳动；
+            # 上下停靠时 bottom 表示停在下边缘。
+            edge = self._dock_edge
+            right = edge == "right"
+            prev = self._layout_key
+            if edge in ("left", "right"):
+                if prev is not None and prev[0] == right:
+                    bottom = prev[1]
+                else:
+                    bottom = self._dock_y > scr.top() + scr.height() // 2
+            else:
+                bottom = edge == "bottom"
         else:
             # 用球心（而不是窗口中心）判定象限：停靠展开 ↔ 自由拖动切换时布局保持一致
             cx = self.x() + self._main.x() + self._main.width() // 2
@@ -598,8 +652,9 @@ class FloatingBallWindow(QWidget):
 
         # 布局只取决于象限与可见按钮集合 —— 没变就不重设尺寸/几何
         # （partial 文本更新和拖动时每帧都会调 _relayout，缓存后只剩一次比较）
-        anchored = self._dock_edge in ("left", "right")
-        key = (right, bottom, tuple(b.text() for b in btns))
+        anchored = self._dock_edge in ("left", "right", "top", "bottom")
+        key = (right, bottom, self._dock_edge if anchored else None,
+               tuple(b.text() for b in btns))
         if key == getattr(self, "_layout_key", None):
             return
         self._layout_key = key
@@ -610,8 +665,39 @@ class FloatingBallWindow(QWidget):
         n = len(btns)
         total_w = n * bw + max(n - 1, 0) * 4
 
+        if anchored and self._dock_edge in ("top", "bottom"):
+            # 停靠+文字展开（上/下边缘）：保持水平窄条贴边，文字面板向内（下方/上方）展开。
+            # 窗口宽 312、高 176：窄条命中区 96x24 居中贴边，文字 280x100，按钮一行。
+            edge = self._dock_edge
+            w = TEXT_W + 2 * m                       # 312
+            sw_win, sh_win = _dock_win_size(edge)    # 96, 24
+            tx = m
+            if bottom:
+                # 窄条在窗口底部（贴屏幕下边缘）：按钮/文字在上方
+                by = m                               # 16
+                ty = m + bh + 4                      # 48
+                h = ty + TEXT_H + 4 + sh_win         # 176
+                strip_y = h - sh_win                 # 152
+            else:
+                # 窄条在窗口顶部（贴屏幕上边缘）：文字/按钮在下方
+                strip_y = 0
+                ty = sh_win + 4                      # 28
+                h = ty + TEXT_H + 4 + bh + m         # 176
+                by = ty + TEXT_H + 4                 # 132
+            strip_x = (w - sw_win) // 2              # 108
+            self.setFixedSize(w, h)
+            self._main.use_strip_widget(edge, sw_win, sh_win)
+            self._main.move(strip_x, strip_y)
+            self._main.set_strip_hover(self._hover_t)
+            self._edit.setGeometry(tx, ty, TEXT_W, TEXT_H)
+            btn_x = tx + (TEXT_W - total_w) // 2
+            for i, b in enumerate(btns):
+                b.move(btn_x + i * (bw + 4), by)
+                b.show()
+            return
+
         if anchored:
-            # 停靠+文字展开：保持贴边窄条形态（不变回圆球），面板贴着窄条向屏幕内展开。
+            # 停靠+文字展开（左/右边缘）：保持贴边竖条形态（不变回圆球），面板向屏幕内展开。
             # 窗口整体仍在屏内，窄条紧贴屏幕左/右边缘（避免跨屏触发混合 DPI 缩放）。
             # 右侧：窄条区 24px 贴右边；左侧：贴左边；文字宽 280，两侧留 16px 间隙。
             w = m + TEXT_W + 16 + int(DOCK_STRIP_W)   # 16 + 280 + 16 + 10 = 322
@@ -702,7 +788,9 @@ class FloatingBallWindow(QWidget):
                     b.show()
 
     def _init_pos(self):
-        if self._dock_edge in ("left", "right") and self._dock_y >= 0:
+        valid_dock = ((self._dock_edge in ("left", "right") and self._dock_y != -1) or
+                      (self._dock_edge in ("top", "bottom") and self._dock_x != -1))
+        if valid_dock:
             self._restore_docked_strip()
             return
         if self._saved_x > 0:
@@ -777,33 +865,49 @@ class FloatingBallWindow(QWidget):
         # 先把小窗口移到最终停靠展开位置再 resize：跨在混合 DPI 屏幕交界时
         # 先 resize 再 move 会被系统按旧屏幕 DPI 缩放窗口（尺寸比例错乱）。
         edge = self._dock_edge
-        if edge in ("left", "right"):
+        if edge in ("left", "right", "top", "bottom"):
             scr = self._screen_for_dock()
-            right = edge == "right"
             L, T = scr.left(), scr.top()
             R = L + scr.width()
             B = T + scr.height()
-            w = 322
-            h = 224
-            bottom = self._dock_y > T + scr.height() // 2
-            ball_off_y = (h - 48) if bottom else 48
-            px = (R - w) if right else L
-            py = max(T, min(self._dock_y - ball_off_y, B - h))
+            if edge in ("left", "right"):
+                right = edge == "right"
+                w = 322
+                h = 224
+                bottom = self._dock_y > T + scr.height() // 2
+                ball_off_y = (h - 48) if bottom else 48
+                px = (R - w) if right else L
+                py = max(T, min(self._dock_y - ball_off_y, B - h))
+            else:
+                w = TEXT_W + 2 * SHADOW_R   # 312
+                h = 176
+                px = max(L, min(self._dock_x - w // 2, R - w))
+                py = T if edge == "top" else B - h
             self.move(int(px), int(py))
             self._win_x, self._win_y = float(int(px)), float(int(py))
         self._relayout()
         self._position_docked_text()
 
     def _position_docked_text(self):
-        """停靠+文字展开时定位窗口：球贴着停靠边，面板向屏幕内展开"""
+        """停靠+文字展开时定位窗口：窄条贴着停靠边，面板向屏幕内展开"""
         if not (self._has_text and self._dock_edge and self._layout_key):
             return
         scr = self._screen_for_dock()
-        right, bottom, _ = self._layout_key
+        edge = self._dock_edge
         w, h = self.width(), self.height()
         L, T = scr.left(), scr.top()
         R = L + scr.width()
         B = T + scr.height()
+        if edge in ("top", "bottom"):
+            x = max(L, min(self._dock_x - w // 2, R - w))
+            y = T if edge == "top" else B - h
+            x = int(x)
+            y = int(y)
+            self.move(x, y)
+            self._win_x, self._win_y = float(x), float(y)
+            self._dock_x = x + w // 2
+            return
+        right, bottom, _, _ = self._layout_key
         # 停靠展开态展示的是窄条控件（24x96）：上置时可见中心在窗口 y+48，下置时在 h-48
         ball_off_y = (h - 48) if bottom else 48
         x = (R - w) if right else L
@@ -816,18 +920,22 @@ class FloatingBallWindow(QWidget):
         self._dock_y = y + ball_off_y
 
     def _restore_docked_strip(self):
-        """恢复到贴边窄条形态（窗口 24x96，可见条 10x72 贴边）"""
+        """恢复到贴边窄条形态（左右 24x96 / 上下 96x24，可见条 10x72 贴边）"""
         edge = self._dock_edge
-        if edge not in ("left", "right"):
+        if edge not in ("left", "right", "top", "bottom"):
             self._pos_small()
             return
         scr = self._screen_for_dock()
         L, T = scr.left(), scr.top()
         R = L + scr.width()
         B = T + scr.height()
-        y = self._dock_y - DOCK_WIN_H // 2
-        y = max(T, min(y, B - DOCK_WIN_H))
-        x = L if edge == "left" else R - DOCK_WIN_W
+        win_w, win_h = _dock_win_size(edge)
+        if edge in ("left", "right"):
+            y = max(T, min(self._dock_y - win_h // 2, B - win_h))
+            x = L if edge == "left" else R - win_w
+        else:
+            x = max(L, min(self._dock_x - win_w // 2, R - win_w))
+            y = T if edge == "top" else B - win_h
         self._layout_key = None
         self._dock_anim = None
         self._sp_active = False
@@ -844,9 +952,14 @@ class FloatingBallWindow(QWidget):
         self._win_x, self._win_y = float(int(x)), float(int(y))
         self.setMinimumSize(0, 0)
         self.setMaximumSize(16777215, 16777215)
-        self.setFixedSize(DOCK_WIN_W, DOCK_WIN_H)
-        self._main.use_strip_widget(edge, DOCK_WIN_W, DOCK_WIN_H)
-        self._dock_y = int(y) + DOCK_WIN_H // 2
+        self.setFixedSize(win_w, win_h)
+        self._main.use_strip_widget(edge, win_w, win_h)
+        if edge in ("left", "right"):
+            self._dock_y = int(y) + win_h // 2
+            self._dock_x = -1
+        else:
+            self._dock_x = int(x) + win_w // 2
+            self._dock_y = -1
 
     def _clamp(self, emit=True):
         """把窗口夹回屏幕内。只有真的移动了才发 position_changed（避免每次 partial 写盘）"""
@@ -870,22 +983,34 @@ class FloatingBallWindow(QWidget):
 
     @staticmethod
     def _magnet_for(cx, cy, scr):
-        """球心到左右边缘的磁吸：返回 (strength 0..1, edge, pull_px)"""
-        T = scr.top()
-        B = T + scr.height()
-        if cy < T or cy > B:
-            return 0.0, None, 0.0
+        """球心到屏幕四条边缘的磁吸：返回 (strength 0..1, edge, pull_px)"""
         L = scr.left()
+        T = scr.top()
         R = L + scr.width()
-        d_left = cx - L
-        d_right = R - cx
-        if d_left < SNAP_DIST and d_left <= d_right:
-            f = max(0.0, 1.0 - max(d_left, 0.0) / SNAP_DIST)
-            return f * f, "left", MAGNET_PULL * f * f
-        if d_right < SNAP_DIST:
-            f = max(0.0, 1.0 - max(d_right, 0.0) / SNAP_DIST)
-            return f * f, "right", MAGNET_PULL * f * f
-        return 0.0, None, 0.0
+        B = T + scr.height()
+        dists = (
+            ("left", abs(cx - L)),
+            ("right", abs(cx - R)),
+            ("top", abs(cy - T)),
+            ("bottom", abs(cy - B)),
+        )
+        edge, d = min(dists, key=lambda kv: kv[1])
+        if d >= SNAP_DIST:
+            return 0.0, None, 0.0
+        f = max(0.0, 1.0 - d / SNAP_DIST)
+        s = f * f
+        return s, edge, MAGNET_PULL * s
+
+    def _visible_strip_center(self):
+        """当前可见窄条中心（屏幕坐标）"""
+        m = self._main
+        edge = self._dock_edge or getattr(m, "_edge", None)
+        gx = self.x() + m.x()
+        gy = self.y() + m.y()
+        if m.paint_mode == "strip":
+            sx, sy, sw, sh = _strip_rect(edge, m.width(), m.height(), self._hover_t, 0.0)
+            return gx + sx + sw / 2.0, gy + sy + sh / 2.0
+        return gx + m.width() / 2.0, gy + m.height() / 2.0
 
     def _set_deform_target(self, target):
         self._def_target = [float(v) for v in target]
@@ -1053,20 +1178,30 @@ class FloatingBallWindow(QWidget):
         cx0 = x0 + w0 / 2.0 + dx
         cy0 = y0 + h0 / 2.0 + dy
         start_shape = [cx0 - sw0 / 2.0, cy0 - sh0 / 2.0, sw0, sh0, min(sw0, sh0) / 2.0]
-        # 目标窗口：贴边、纵向锚定当前球心
-        ball_cy = y0 + 44.0
-        ey = ball_cy - DOCK_WIN_H / 2.0
-        ey = float(int(round(max(T, min(ey, B - DOCK_WIN_H)))))
-        ex = float(L) if edge == "left" else float(R - DOCK_WIN_W)
-        end_rect = [ex, ey, float(DOCK_WIN_W), float(DOCK_WIN_H)]
-        # 目标形状（屏幕坐标）：贴边窄条
-        sx1 = float(L) if edge == "left" else float(R - DOCK_STRIP_W)
-        sy1 = ey + (DOCK_WIN_H - DOCK_STRIP_H) / 2.0
-        end_shape = [sx1, sy1, DOCK_STRIP_W, DOCK_STRIP_H, DOCK_STRIP_W / 2.0]
+        # 目标窗口 / 目标形状（屏幕坐标）：贴边窄条
+        if edge in ("left", "right"):
+            ball_cy = y0 + 44.0
+            ey = ball_cy - DOCK_WIN_H / 2.0
+            ey = float(int(round(max(T, min(ey, B - DOCK_WIN_H)))))
+            ex = float(L) if edge == "left" else float(R - DOCK_WIN_W)
+            end_rect = [ex, ey, float(DOCK_WIN_W), float(DOCK_WIN_H)]
+            sx1, sy1, sw1, sh1 = _strip_rect(edge, DOCK_WIN_W, DOCK_WIN_H)
+            end_shape = [ex + sx1, ey + sy1, sw1, sh1, min(sw1, sh1) / 2.0]
+            self._dock_y = int(ey) + DOCK_WIN_H // 2
+            self._dock_x = -1
+        else:
+            ball_cx = x0 + 44.0
+            ex = ball_cx - DOCK_WIN_H / 2.0   # 横条窗口宽 96
+            ex = float(int(round(max(L, min(ex, R - DOCK_WIN_H)))))
+            ey = float(T) if edge == "top" else float(B - DOCK_WIN_W)
+            end_rect = [ex, ey, float(DOCK_WIN_H), float(DOCK_WIN_W)]
+            sx1, sy1, sw1, sh1 = _strip_rect(edge, DOCK_WIN_H, DOCK_WIN_W)
+            end_shape = [ex + sx1, ey + sy1, sw1, sh1, min(sw1, sh1) / 2.0]
+            self._dock_x = int(ex) + DOCK_WIN_H // 2
+            self._dock_y = -1
 
         self._dock_edge = edge
         self._dock_screen = scr_obj.name()
-        self._dock_y = int(ey) + DOCK_WIN_H // 2
         self._docked = False
         self._hover_t = 0.0
         self._hover_v = 0.0
@@ -1091,28 +1226,24 @@ class FloatingBallWindow(QWidget):
     def _start_undock(self, scr):
         """贴边窄条 → 自由圆球（点击展开）"""
         edge = self._dock_edge
-        if edge not in ("left", "right"):
+        if edge not in ("left", "right", "top", "bottom"):
             return
         L, T = scr.left(), scr.top()
         R = L + scr.width()
         B = T + scr.height()
         w0, h0 = float(self.width()), float(self.height())
         x0, y0 = float(self.x()), float(self.y())
-        strip_w = DOCK_STRIP_W + (DOCK_STRIP_HOVER_W - DOCK_STRIP_W) * _clampf(self._hover_t, 0.0, 1.0)
         # 锚定当前可见窄条中心
-        if edge == "right":
-            cx_screen = x0 + w0 - strip_w / 2.0
-            start_sx = x0 + w0 - strip_w
-        else:
-            cx_screen = x0 + strip_w / 2.0
-            start_sx = x0
-        cy_screen = y0 + h0 / 2.0
+        cx_screen, cy_screen = self._visible_strip_center()
         tx = int(round(cx_screen - 44.0))
         ty = int(round(cy_screen - 44.0))
         tx = max(L, min(tx, R - 88))
         ty = max(T, min(ty, B - 88))
-        start_shape = [start_sx, y0 + (h0 - DOCK_STRIP_H) / 2.0,
-                       strip_w, DOCK_STRIP_H, strip_w / 2.0]
+        m = self._main
+        rsx, rsy, rsw, rsh = _strip_rect(edge, m.width(), m.height(),
+                                         self._hover_t, 0.0)
+        start_shape = [self.x() + m.x() + rsx, self.y() + m.y() + rsy,
+                       rsw, rsh, min(rsw, rsh) / 2.0]
         end_shape = [tx + 24.0, ty + 24.0, 40.0, 40.0, 20.0]
         self._docked = False
         self._hover_t = 0.0
@@ -1174,9 +1305,10 @@ class FloatingBallWindow(QWidget):
         ey = int(round(a["end"][1]))
         if a["kind"] == "dock":
             edge = a["edge"]
+            win_w, win_h = _dock_win_size(edge)
             self.setMinimumSize(0, 0)
             self.setMaximumSize(16777215, 16777215)
-            self.setFixedSize(DOCK_WIN_W, DOCK_WIN_H)
+            self.setFixedSize(win_w, win_h)
             self.move(ex, ey)
             self._win_x, self._win_y = float(ex), float(ey)
             self._docked = True
@@ -1184,11 +1316,17 @@ class FloatingBallWindow(QWidget):
             self._hover_v = 0.0
             self._hover_target = 0.0
             self._hover_active = False
-            self._main.use_strip_widget(edge, DOCK_WIN_W, DOCK_WIN_H)
-            self._dock_y = ey + DOCK_WIN_H // 2
+            self._main.use_strip_widget(edge, win_w, win_h)
+            if edge in ("left", "right"):
+                self._dock_y = ey + win_h // 2
+                self._dock_x = -1
+            else:
+                self._dock_x = ex + win_w // 2
+                self._dock_y = -1
         else:
             self._dock_edge = None
             self._dock_y = -1
+            self._dock_x = -1
             self._dock_screen = ""
             self._docked = False
             self._hover_t = 0.0
@@ -1296,6 +1434,14 @@ class FloatingBallWindow(QWidget):
             self._drag_mode = "strip"
             self._strip_base = [self.x(), self.y()]
             self._strip_moved = 0.0
+        elif self._has_text and self._dock_edge:
+            # 停靠+文字展开态：沿边拖动 = 沿边缘滑动；垂直边缘向内拖 = 解除停靠
+            self._drag_mode = "dock_expanded"
+            self._strip_base = [self.x(), self.y()]
+            if self._dock_edge in ("left", "right"):
+                self._anchor_off = self._dock_y - self.y()
+            else:
+                self._anchor_off = self._dock_x - self.x()
         else:
             self._drag_mode = "free"
             self._drag_raw = [float(self.x()), float(self.y())]
@@ -1309,6 +1455,39 @@ class FloatingBallWindow(QWidget):
         if mode == "strip":
             self._move_strip_drag(gpos)
             return
+        if mode == "dock_expanded":
+            delta_p = gpos - self._press_pos
+            edge = self._dock_edge
+            along_y = edge in ("left", "right")
+            if not self._did_drag:
+                if delta_p.manhattanLength() <= CLICK:
+                    return
+                along = delta_p.y() if along_y else delta_p.x()
+                perp = delta_p.x() if along_y else delta_p.y()
+                if abs(along) > abs(perp):
+                    self._did_drag = True
+                else:
+                    # 垂直边缘向内拖 → 解除停靠，按自由展开面板拖动处理
+                    self._drag_mode = "free"
+            if self._drag_mode == "dock_expanded":
+                scr = self._screen_for_dock()
+                L, T = scr.left(), scr.top()
+                R = L + scr.width()
+                B = T + scr.height()
+                bx, by = self._strip_base
+                if along_y:
+                    nx = bx
+                    ny = int(round(max(T, min(by + delta_p.y(), B - self.height()))))
+                    self._dock_y = ny + self._anchor_off
+                else:
+                    nx = int(round(max(L, min(bx + delta_p.x(), R - self.width()))))
+                    ny = by
+                    self._dock_x = nx + self._anchor_off
+                if (nx, ny) != (self.x(), self.y()):
+                    self.move(nx, ny)
+                    self._win_x, self._win_y = float(nx), float(ny)
+                self._did_drag = True
+                return
 
         delta = gpos - self._drag_pt
         if not self._did_drag:
@@ -1318,19 +1497,11 @@ class FloatingBallWindow(QWidget):
             # 停靠+文字展开态开始拖动：解除停靠并切回标准四象限布局；
             # 重新定位窗口补偿两种布局的锚点差，保证锚点屏幕坐标不跳。
             if self._has_text and self._dock_edge:
-                if self._main.paint_mode == "strip":
-                    # 停靠展开态显示的是贴边窄条：锚点取可见窄条中心
-                    if self._main._edge == "right":
-                        ball_cx = (self.x() + self._main.x() + self._main.width()
-                                   - DOCK_STRIP_W / 2.0)
-                    else:
-                        ball_cx = (self.x() + self._main.x() + DOCK_STRIP_W / 2.0)
-                    ball_cy = self.y() + self._main.y() + self._main.height() / 2.0
-                else:
-                    ball_cx = self.x() + self._main.x() + self._main.width() / 2.0
-                    ball_cy = self.y() + self._main.y() + self._main.height() / 2.0
+                # 停靠展开态显示的是贴边窄条：锚点取可见窄条中心
+                ball_cx, ball_cy = self._visible_strip_center()
                 self._dock_edge = None
                 self._dock_y = -1
+                self._dock_x = -1
                 self._dock_screen = ""
                 self._layout_key = None
                 self._relayout()
@@ -1358,6 +1529,10 @@ class FloatingBallWindow(QWidget):
                 nx -= pull
             elif edge == "right":
                 nx += pull
+            elif edge == "top":
+                ny -= pull
+            elif edge == "bottom":
+                ny += pull
             self._update_drag_deform(self._drag_vx, self._drag_vy, strength, edge)
         else:
             self._update_drag_deform(self._drag_vx, self._drag_vy, 0.0, None)
@@ -1371,23 +1546,41 @@ class FloatingBallWindow(QWidget):
             self._relayout()
 
     def _move_strip_drag(self, gpos):
-        """贴边窄条按住拖动：橡皮筋拉扯，超过阈值剥离"""
+        """贴边窄条按住拖动：沿边缘滑动；垂直边缘向外拉为橡皮筋，超过阈值剥离"""
         edge = self._dock_edge
         delta = gpos - self._press_pos
-        pull = (-delta.x()) if edge == "right" else delta.x()
+        if edge == "left":
+            pull = delta.x()
+        elif edge == "right":
+            pull = -delta.x()
+        elif edge == "top":
+            pull = delta.y()
+        else:  # bottom
+            pull = -delta.y()
         if pull < 0.0:
             pull = 0.0
         if pull > PEEL_DIST:
             self._peel_to_free(gpos)
             return
-        move_len = max(pull, float(abs(delta.y())))
+        move_len = max(pull, float(abs(delta.y())), float(abs(delta.x())))
         if move_len > self._strip_moved:
             self._strip_moved = move_len
+        # 沿停靠边滑动（夹在当前停靠屏幕的可用区域内）
+        scr = self._screen_for_dock()
+        L, T = scr.left(), scr.top()
+        R = L + scr.width()
+        B = T + scr.height()
+        bx, by = self._strip_base
         # 橡皮筋：只跟 30%
         rub = int(round(pull * 0.3))
-        bx, by = self._strip_base
-        nx = bx - rub if edge == "right" else bx + rub
-        ny = by
+        if edge in ("left", "right"):
+            nx = bx + rub if edge == "left" else bx - rub
+            ny = int(round(max(T, min(by + delta.y(), B - DOCK_WIN_H))))
+            self._dock_y = ny + DOCK_WIN_H // 2
+        else:
+            nx = int(round(max(L, min(bx + delta.x(), R - DOCK_WIN_H))))
+            ny = by + rub if edge == "top" else by - rub
+            self._dock_x = nx + DOCK_WIN_H // 2
         if (nx, ny) != (self.x(), self.y()):
             self.move(nx, ny)
             self._win_x, self._win_y = float(nx), float(ny)
@@ -1396,15 +1589,10 @@ class FloatingBallWindow(QWidget):
 
     def _peel_to_free(self, gpos):
         """窄条被拉离边缘超过阈值 → 剥离成自由圆球继续拖"""
-        edge = self._dock_edge
-        wx, wy = self.x(), self.y()
-        if edge == "right":
-            cx = wx + DOCK_WIN_W - DOCK_STRIP_W / 2.0
-        else:
-            cx = wx + DOCK_STRIP_W / 2.0
-        cy = wy + DOCK_WIN_H / 2.0
+        cx, cy = self._visible_strip_center()
         self._dock_edge = None
         self._dock_y = -1
+        self._dock_x = -1
         self._dock_screen = ""
         self._docked = False
         self._hover_t = 0.0
@@ -1436,12 +1624,26 @@ class FloatingBallWindow(QWidget):
         if mode is None:
             return
         self._drag_mode = None
+        if mode == "dock_expanded":
+            # 沿边滑动结束：保留新位置并通知保存（向内拖动已在 move 中转 free）
+            moved = (self.x(), self.y()) != (self._strip_base[0], self._strip_base[1])
+            if self._did_drag and moved:
+                self.position_changed.emit()
+            self._did_drag = False
+            return
         if mode == "strip":
             self._main.set_strip_peel(0.0)
+            slid = (self.y() != self._strip_base[1]
+                    if self._dock_edge in ("left", "right")
+                    else self.x() != self._strip_base[0])
             if self._strip_moved < CLICK:
                 # 点击 → 展开为自由圆球
                 self._strip_moved = 0.0
                 self._on_strip_click()
+            elif slid:
+                # 沿边滑动后松手 → 停在新位置（若仍有垂直边方向橡皮筋偏移则弹回贴边）
+                self._strip_moved = 0.0
+                self._settle_strip_slide()
             else:
                 # 5~20px 橡皮筋松手 → 弹回停靠位置
                 self._strip_moved = 0.0
@@ -1504,6 +1706,32 @@ class FloatingBallWindow(QWidget):
         self._sp_target = [float(bx), float(by)]
         self._sp_active = True
         self._pending_emit = False
+        self._ensure_anim()
+
+    def _settle_strip_slide(self):
+        """窄条沿边滑动松手：记录新停靠位置；若还有垂直边方向橡皮筋偏移则弹回贴边"""
+        edge = self._dock_edge
+        nx, ny = self.x(), self.y()
+        bx, by = self._strip_base
+        if edge in ("left", "right"):
+            self._dock_y = ny + DOCK_WIN_H // 2
+            self._dock_x = -1
+            if nx == bx:
+                self.position_changed.emit()
+                return
+            target = [float(bx), float(ny)]
+        else:
+            self._dock_x = nx + DOCK_WIN_H // 2
+            self._dock_y = -1
+            if ny == by:
+                self.position_changed.emit()
+                return
+            target = [float(nx), float(by)]
+        self._sp_pos = [self._win_x, self._win_y]
+        self._sp_vel = [0.0, 0.0]
+        self._sp_target = target
+        self._sp_active = True
+        self._pending_emit = True
         self._ensure_anim()
 
     def _on_strip_click(self):
@@ -1787,8 +2015,12 @@ class _Ball(QWidget):
         dx, dy, sx, sy = self._deform
         if self._magnet > 0.0 and self._magnet_edge:
             m = self._magnet
-            sx *= 1.0 + 0.07 * m
-            sy *= 1.0 - 0.03 * m
+            if self._magnet_edge in ("left", "right"):
+                sx *= 1.0 + 0.07 * m
+                sy *= 1.0 - 0.03 * m
+            else:
+                sy *= 1.0 + 0.07 * m
+                sx *= 1.0 - 0.03 * m
         cx = w / 2.0 + dx
         cy = h / 2.0 + dy
         # 限制在控件范围内（拖拽形变 + 磁吸叠加时也不被裁切）
@@ -1857,20 +2089,18 @@ class _Ball(QWidget):
 
     def _paint_body_strip(self, p, base, border):
         ww, wh = self.width(), self.height()
-        strip_w = (DOCK_STRIP_W
-                   + (DOCK_STRIP_HOVER_W - DOCK_STRIP_W) * _clampf(self._hover_t, 0.0, 1.05)
-                   + 5.0 * self._peel)
-        strip_w = min(max(2.0, strip_w), float(ww))
-        strip_h = min(DOCK_STRIP_H, float(wh))
-        sx = (ww - strip_w) if self._edge == "right" else 0.0
-        sy = (wh - strip_h) / 2.0
-        rect = QRectF(sx, sy, strip_w, strip_h)
-        rad = strip_w / 2.0
+        edge = self._edge
+        sx, sy, sw, sh = _strip_rect(edge, ww, wh, self._hover_t, self._peel)
+        rect = QRectF(sx, sy, sw, sh)
+        rad = min(sw, sh) / 2.0
         self._paint_rounded_body(p, rect, rad, base, border)
         if self._connected:
-            s = min(4.5, strip_w * 0.48)
-            ccx = rect.center().x()
-            ccy = rect.center().y() + strip_h * 0.24
+            s = min(4.5, min(sw, sh) * 0.48)
+            ccx, ccy = rect.center().x(), rect.center().y()
+            if edge in ("top", "bottom"):
+                ccx += sw * 0.24
+            else:
+                ccy += sh * 0.24
             p.setBrush(QColor(0, 200, 0, 220))
             p.setPen(Qt.NoPen)
             p.drawEllipse(QRectF(ccx - s / 2.0, ccy - s / 2.0, s, s))

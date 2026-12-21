@@ -149,6 +149,27 @@ def dock_right(b, scr):
     return b._dock_y
 
 
+def dock_tb(b, edge, scr):
+    """把自由球拖到上/下边缘并完成停靠，返回停靠后窄条中心 x"""
+    L, T = scr.left(), scr.top()
+    R, B = L + scr.width(), T + scr.height()
+    target_cx = L + scr.width() // 2
+    if edge == "top":
+        target_cy = T + 20
+        b.move(target_cx - 44, T + 100)
+        b._sync_pos()
+        cur = drag_free(b, 0, target_cy - (b.y() + 44))
+    else:
+        target_cy = B - 20
+        b.move(target_cx - 44, B - 164)
+        b._sync_pos()
+        cur = drag_free(b, 0, target_cy - (b.y() + 44))
+    release(b, cur)
+    wait_anim_done(b)
+    app.processEvents()
+    return b._dock_x
+
+
 def ball_center_screen(b):
     m = b._main
     # 注意：QRect.center() 对偶数尺寸取 (w-1)/2，圆是画在 w/2 处
@@ -288,10 +309,16 @@ def case_magnet():
     s_r, e_r, p_r = FloatingBallWindow._magnet_for(970.0, 400.0, scr)
     check("右边缘 30px 内磁吸生效", e_r == "right" and s_r > 0 and p_r > 0,
           f"s={s_r:.3f} e={e_r} p={p_r:.2f}")
+    s_t, e_t, p_t = FloatingBallWindow._magnet_for(500.0, 30.0, scr)
+    check("上边缘 30px 内磁吸生效", e_t == "top" and s_t > 0 and p_t > 0,
+          f"s={s_t:.3f} e={e_t} p={p_t:.2f}")
+    s_b, e_b, p_b = FloatingBallWindow._magnet_for(500.0, 770.0, scr)
+    check("下边缘 30px 内磁吸生效", e_b == "bottom" and s_b > 0 and p_b > 0,
+          f"s={s_b:.3f} e={e_b} p={p_b:.2f}")
     s_m, e_m, p_m = FloatingBallWindow._magnet_for(500.0, 400.0, scr)
     check("中间区域无磁吸", e_m is None and s_m == 0 and p_m == 0)
-    s_far, e_far, _ = FloatingBallWindow._magnet_for(5.0, 900.0, scr)
-    check("屏幕外 y 不触发磁吸", e_far is None and s_far == 0.0)
+    s_far, e_far, _ = FloatingBallWindow._magnet_for(500.0, 900.0, scr)
+    check("远离所有边缘不触发磁吸", e_far is None and s_far == 0.0)
     # 离边越近吸力越大
     _, _, p_near = FloatingBallWindow._magnet_for(5.0, 400.0, scr)
     _, _, p_far = FloatingBallWindow._magnet_for(50.0, 400.0, scr)
@@ -451,7 +478,7 @@ def case_dock_right_and_restore():
           f"({b.width()},{b.height()})")
     check("停靠后动画定时器停止", not b._anim_timer.isActive())
     check("停靠只发过一次位置信号", len(emitted) == 1, f"{len(emitted)} 次")
-    x, y, edge, dy, screen_name = b.save_state()
+    x, y, edge, dy, screen_name, dx_state = b.save_state()
     check("save_state 字段完整",
           edge == "right" and dy == dock_y and isinstance(screen_name, str) and len(screen_name) > 0,
           f"edge={edge} dy={dy} screen={screen_name!r}")
@@ -731,6 +758,152 @@ def case_invalid_dock_config():
     close_ball(b)
 
 
+def case_strip_vertical_slide():
+    print("\n[用例] 贴边窄条沿边上下滑动")
+    scr = app.primaryScreen().availableGeometry()
+    L, T = scr.left(), scr.top()
+    R, B = L + scr.width(), T + scr.height()
+    b = new_ball()
+    dock_right(b, scr)
+    base_x, base_y = b.x(), b.y()
+    emitted = []
+    b.position_changed.connect(lambda: emitted.append(1))
+
+    # 正常向下滑动 60px：贴边 x 不变、保留停靠、新纵向位置持久化
+    center = QPoint(b.x() + 18, b.y() + 48)
+    press(b, center)
+    move(b, QPoint(center.x(), center.y() + 60))
+    app.processEvents()
+    check("向下滑动后窗口纵向移动 60px", b.y() == base_y + 60 and b.x() == base_x,
+          f"pos=({b.x()},{b.y()}) base=({base_x},{base_y})")
+    check("滑动中仍保持停靠并有新 dock_y",
+          b._docked and b._dock_edge == "right" and b._dock_y == b.y() + DOCK_WIN_H // 2,
+          f"docked={b._docked} edge={b._dock_edge} dock_y={b._dock_y}")
+    release(b, QPoint(center.x(), center.y() + 60))
+    app.processEvents()
+    check("滑动松手停在原地不回弹", b.pos() == QPoint(base_x, base_y + 60),
+          f"pos={b.pos()}")
+    check("滑动松手发一次 position_changed", len(emitted) == 1, f"{len(emitted)} 次")
+    st = b.save_state()
+    check("save_state 保存新 dock_y", st[2] == "right" and st[3] == base_y + 60 + DOCK_WIN_H // 2,
+          f"state={st}")
+
+    # 向上拖到顶：夹在屏幕可用区域顶部
+    cur_center = QPoint(b.x() + 18, b.y() + 48)
+    press(b, cur_center)
+    move(b, QPoint(cur_center.x(), cur_center.y() - 5000))
+    app.processEvents()
+    check("向上滑到顶被夹在可用区域顶部", b.y() == T and b.x() == base_x,
+          f"y={b.y()} T={T}")
+    release(b, QPoint(cur_center.x(), cur_center.y() - 5000))
+    app.processEvents()
+    check("顶部夹取松手后位置保持且已保存",
+          b.y() == T and b._dock_y == T + DOCK_WIN_H // 2 and len(emitted) == 2,
+          f"y={b.y()} dock_y={b._dock_y} emitted={len(emitted)}")
+
+    # 向下拖到底：夹在可用区域底部
+    cur_center = QPoint(b.x() + 18, b.y() + 48)
+    press(b, cur_center)
+    move(b, QPoint(cur_center.x(), cur_center.y() + 5000))
+    app.processEvents()
+    check("向下滑到底被夹在可用区域底部", b.y() == B - DOCK_WIN_H,
+          f"y={b.y()} B={B}")
+    release(b, QPoint(cur_center.x(), cur_center.y() + 5000))
+    app.processEvents()
+    check("底部夹取松手后位置保持且已保存",
+          b.y() == B - DOCK_WIN_H and b._dock_y == B - DOCK_WIN_H + DOCK_WIN_H // 2
+          and len(emitted) == 3,
+          f"y={b.y()} dock_y={b._dock_y} emitted={len(emitted)}")
+    close_ball(b)
+
+    # 斜向拖动（横向橡皮筋 10px + 纵向 40px）：松手后横向弹回贴边、纵向停在新位置
+    b2 = new_ball()
+    dock_right(b2, scr)
+    bx, by = b2.x(), b2.y()
+    em2 = []
+    b2.position_changed.connect(lambda: em2.append(1))
+    c2 = QPoint(b2.x() + 18, b2.y() + 48)
+    press(b2, c2)
+    move(b2, QPoint(c2.x() - 10, c2.y() + 40))
+    app.processEvents()
+    check("斜向拖动：横向橡皮筋 30% + 纵向滑动",
+          b2.x() == bx - 3 and b2.y() == by + 40,
+          f"pos=({b2.x()},{b2.y()}) expect=({bx - 3},{by + 40})")
+    release(b2, QPoint(c2.x() - 10, c2.y() + 40))
+    wait_anim_done(b2)
+    check("松手后横向回贴、纵向停在新位置",
+          b2.pos() == QPoint(bx, by + 40) and b2._dock_y == by + 40 + DOCK_WIN_H // 2,
+          f"pos={b2.pos()} dock_y={b2._dock_y}")
+    check("斜向滑动收敛后发一次 position_changed", len(em2) == 1, f"{len(em2)} 次")
+    check("收敛后定时器停止", not b2._anim_timer.isActive())
+    # 滑动后仍可点击展开
+    cc = QPoint(b2.x() + 18, b2.y() + 48)
+    press(b2, cc)
+    release(b2, cc)
+    check("滑动后单击窄条仍能展开", b2._dock_anim is not None and b2._dock_anim["kind"] == "undock")
+    b2._finish_animation_now(emit=False)
+    close_ball(b2)
+
+
+def case_expanded_vertical_slide():
+    print("\n[用例] 停靠展开面板沿边上下滑动")
+    scr = app.primaryScreen().availableGeometry()
+    L, T = scr.left(), scr.top()
+    R, B = L + scr.width(), T + scr.height()
+    b = new_ball()
+    dock_right(b, scr)
+    b._dock_y = T + scr.height() // 2
+    b._restore_docked_strip()
+    b._show("停靠展开文字")
+    app.processEvents()
+    bc0 = anchor_center_screen(b)
+    base_x, base_y = b.x(), b.y()
+    layout0 = b._layout_key
+    check("准备：展开态为窄条面板", b._main.paint_mode == "strip" and b._has_text)
+
+    emitted = []
+    b.position_changed.connect(lambda: emitted.append(1))
+    press(b, bc0)
+    move(b, QPoint(bc0.x(), bc0.y() + 40))
+    app.processEvents()
+    bc1 = anchor_center_screen(b)
+    check("竖向拖动沿边滑动 40px、x 不变",
+          b.x() == base_x and b.y() == base_y + 40,
+          f"pos=({b.x()},{b.y()}) base=({base_x},{base_y})")
+    check("滑动中保持停靠展开、窄条形态与布局不翻面",
+          b._dock_edge == "right" and b._has_text and b._main.paint_mode == "strip"
+          and b._layout_key == layout0,
+          f"edge={b._dock_edge} key={b._layout_key} layout0={layout0}")
+    check("锚点随窗口同步下移 40px", bc1.x() == bc0.x() and bc1.y() == bc0.y() + 40,
+          f"{bc0} -> {bc1}")
+    check("滑动中窗口不超出屏幕", b.y() >= T and b.y() + b.height() <= B,
+          f"y={b.y()} h={b.height()} B={B}")
+    release(b, QPoint(bc0.x(), bc0.y() + 40))
+    app.processEvents()
+    check("滑动松手发一次 position_changed", len(emitted) == 1, f"{len(emitted)} 次")
+    st = b.save_state()
+    check("新 dock_y 已记录", st[2] == "right" and st[3] == b._dock_y,
+          f"state={st} dock_y={b._dock_y}")
+
+    # 后续文字刷新不跳位、不翻面
+    b._show("后续刷新文字")
+    app.processEvents()
+    check("后续文字刷新窗口与锚点不跳",
+          b.pos() == QPoint(base_x, base_y + 40) and anchor_center_screen(b) == bc1
+          and b._main.paint_mode == "strip",
+          f"pos={b.pos()} anchor={anchor_center_screen(b)} vs {bc1}")
+
+    # 向上拖到顶：面板夹在屏幕内
+    press(b, bc1)
+    move(b, QPoint(bc1.x(), bc1.y() - 5000))
+    app.processEvents()
+    check("展开面板向上滑到顶被夹在屏幕内", b.y() == T, f"y={b.y()} T={T}")
+    release(b, QPoint(bc1.x(), bc1.y() - 5000))
+    app.processEvents()
+    check("顶部松手再发一次 position_changed", len(emitted) == 2, f"{len(emitted)} 次")
+    close_ball(b)
+
+
 def case_drag_from_docked_text_undocks():
     print("\n[用例] 停靠展开态拖动 → 解除停靠、球坐标不跳")
     scr = app.primaryScreen().availableGeometry()
@@ -761,6 +934,232 @@ def case_drag_from_docked_text_undocks():
     check("保存状态为自由位置", b.save_state()[2] == "", f"state={b.save_state()}")
     check("拖动后仍显示文字", b._has_text and b._edit.isVisible())
     close_ball(b)
+
+
+def case_dock_top_bottom():
+    print("\n[用例] 上/下边缘停靠、悬停、沿边滑动、剥离、展开与持久化")
+    scr = app.primaryScreen().availableGeometry()
+    L, T = scr.left(), scr.top()
+    R, B = L + scr.width(), T + scr.height()
+    for edge in ("top", "bottom"):
+        b = new_ball()
+        emitted = []
+        b.position_changed.connect(lambda: emitted.append(1))
+        dock_x = dock_tb(b, edge, scr)
+        win_w, win_h = DOCK_WIN_H, DOCK_WIN_W  # 96, 24
+        check(f"{edge} 停靠后状态正确",
+              b._docked and b._dock_edge == edge and b.width() == win_w
+              and b.height() == win_h,
+              f"docked={b._docked} edge={b._dock_edge} size=({b.width()},{b.height()})")
+        flush_ok = (b.y() == T) if edge == "top" else (b.y() + b.height() == B)
+        check(f"{edge} 窗口紧贴屏幕边缘", flush_ok and L <= b.x() <= R - win_w,
+              f"pos=({b.x()},{b.y()}) TR=({L},{T},{R},{B})")
+        check(f"{edge} 记录 dock_x / 清空 dock_y",
+              b._dock_x == b.x() + win_w // 2 and b._dock_y == -1,
+              f"dock_x={b._dock_x} x={b.x()} dock_y={b._dock_y}")
+        check(f"{edge} 停靠只发一次位置信号且定时器停止",
+              len(emitted) == 1 and not b._anim_timer.isActive(),
+              f"emitted={len(emitted)} timer={b._anim_timer.isActive()}")
+        check(f"{edge} 停靠态为横向窄条绘制",
+              b._main.paint_mode == "strip" and b._main._edge == edge
+              and b._main.width() == win_w and b._main.height() == win_h,
+              f"mode={b._main.paint_mode} edge={b._main._edge}")
+
+        # 持久化
+        st = b.save_state()
+        check(f"{edge} save_state 字段",
+              len(st) == 6 and st[2] == edge and st[3] == -1 and st[5] == dock_x
+              and isinstance(st[4], str) and len(st[4]) > 0,
+              f"state={st}")
+        b2 = FloatingBallWindow()
+        b2.load_pos(st[0], st[1], st[2], st[3], st[4], st[5])
+        b2.show()
+        app.processEvents()
+        OPEN_WINDOWS.append(b2)
+        flush2 = (b2.y() == T) if edge == "top" else (b2.y() + b2.height() == B)
+        check(f"{edge} 重启恢复横向窄条",
+              b2._docked and b2._dock_edge == edge and b2.width() == win_w
+              and b2.height() == win_h and flush2 and abs(b2._dock_x - dock_x) <= 1,
+              f"docked={b2._docked} edge={b2._dock_edge} size=({b2.width()},{b2.height()}) dock_x={b2._dock_x}")
+        close_ball(b2)
+
+        # 悬停变粗（垂直厚度 10→14），窗口不动
+        pos0, size0 = b.pos(), b.size()
+        b._on_strip_hover(True)
+        pump(260)
+        check(f"{edge} 悬停厚度接近 1 且窗口不动",
+              b._hover_t > 0.9 and b.pos() == pos0 and b.size() == size0,
+              f"hover_t={b._hover_t:.3f}")
+        img = b._main.grab().toImage()
+        y_probe = 12 if edge == "top" else 11
+        check(f"{edge} 悬停后窄条向内变厚可见",
+              img.pixelColor(win_w // 2, y_probe).alpha() > 0,
+              f"alpha={img.pixelColor(win_w // 2, y_probe).alpha()}")
+        b._on_strip_hover(False)
+        wait_anim_done(b)
+        check(f"{edge} 移开悬停恢复", abs(b._hover_t) < 0.02 and not b._anim_timer.isActive())
+
+        # 沿边缘横向滑动 40px
+        bc = QPoint(int(round(b._visible_strip_center()[0])), int(round(b._visible_strip_center()[1])))
+        base_x, base_y = b.x(), b.y()
+        delta_x = 40 if base_x + 40 <= R - win_w else -40
+        emitted.clear()
+        press(b, bc)
+        move(b, QPoint(bc.x() + delta_x, bc.y()))
+        app.processEvents()
+        check(f"{edge} 沿边缘横向滑动 40px",
+              b.x() == base_x + delta_x and b.y() == base_y
+              and b._dock_x == b.x() + win_w // 2 and b._dock_edge == edge,
+              f"pos=({b.x()},{b.y()}) base=({base_x},{base_y}) dock_x={b._dock_x}")
+        release(b, QPoint(bc.x() + delta_x, bc.y()))
+        app.processEvents()
+        check(f"{edge} 滑动松手停在新位置并保存一次",
+              b.pos() == QPoint(base_x + delta_x, base_y) and len(emitted) == 1
+              and b.save_state()[5] == b._dock_x,
+              f"pos={b.pos()} emitted={len(emitted)} st={b.save_state()}")
+
+        # 垂直边方向橡皮筋（10px）→ 松手回贴
+        bc = QPoint(int(round(b._visible_strip_center()[0])), int(round(b._visible_strip_center()[1])))
+        base_x, base_y = b.x(), b.y()
+        outward = 10 if edge == "top" else -10
+        emitted.clear()
+        press(b, bc)
+        move(b, QPoint(bc.x(), bc.y() + outward))
+        app.processEvents()
+        rub = 3 if edge == "top" else -3
+        check(f"{edge} 向外橡皮筋 30% 跟随并被拉长",
+              b.y() == base_y + rub and b.x() == base_x and b._main._peel > 0.4,
+              f"y={b.y()} expect={base_y + rub} peel={b._main._peel:.2f}")
+        release(b, QPoint(bc.x(), bc.y() + outward))
+        wait_anim_done(b)
+        check(f"{edge} 橡皮筋松手回贴且不保存",
+              b.pos() == QPoint(base_x, base_y) and b._docked and len(emitted) == 0,
+              f"pos={b.pos()} emitted={len(emitted)}")
+
+        # 向外拉 >20px → 剥离自由圆球
+        bc = QPoint(int(round(b._visible_strip_center()[0])), int(round(b._visible_strip_center()[1])))
+        press(b, bc)
+        move(b, QPoint(bc.x(), bc.y() + (30 if edge == "top" else -30)))
+        check(f"{edge} 向外拉 >20px 剥离为自由圆球",
+              b._dock_edge is None and not b._docked and b.width() == 88
+              and b._drag_mode == "free",
+              f"edge={b._dock_edge} docked={b._docked} w={b.width()} mode={b._drag_mode}")
+        # 往回拖到屏幕内再松手
+        cur = QPoint(bc.x(), bc.y() + (30 if edge == "top" else -30))
+        move(b, QPoint(cur.x(), cur.y() + (100 if edge == "top" else -100)))
+        release(b, QPoint(cur.x(), cur.y() + (100 if edge == "top" else -100)))
+        wait_anim_done(b)
+        check(f"{edge} 剥离后保持自由圆球",
+              not b._docked and b._dock_edge is None and b.width() == 88)
+        close_ball(b)
+
+        # 展开文字：保持横向窄条贴边，面板向内展开
+        dx0 = L + scr.width() // 2
+        b3 = FloatingBallWindow()
+        b3.load_pos(0, 0, edge, -1, app.primaryScreen().name(), dx0)
+        b3.show()
+        app.processEvents()
+        OPEN_WINDOWS.append(b3)
+        em3 = []
+        b3.position_changed.connect(lambda: em3.append(1))
+        check(f"{edge} 准备：窄条贴边", b3._docked and b3._dock_edge == edge)
+        b3._show("上下边缘展开文字")
+        app.processEvents()
+        check(f"{edge} 展开后窗口尺寸 312x176 且贴边",
+              b3.width() == 312 and b3.height() == 176
+              and ((b3.y() == T) if edge == "top" else (b3.y() + b3.height() == B)),
+              f"pos={b3.pos()} size=({b3.width()},{b3.height()})")
+        check(f"{edge} 展开后仍保持横向窄条形态",
+              b3._main.paint_mode == "strip" and b3._main._edge == edge
+              and b3._main.width() == win_w and b3._main.height() == win_h,
+              f"mode={b3._main.paint_mode} edge={b3._main._edge} size=({b3._main.width()},{b3._main.height()})")
+        check(f"{edge} 展开布局方向正确",
+              b3._layout_key and b3._layout_key[1] == (edge == "bottom"),
+              f"key={b3._layout_key}")
+        bc3 = QPoint(int(round(b3._visible_strip_center()[0])), int(round(b3._visible_strip_center()[1])))
+        exp_y = (T + 5) if edge == "top" else (B - 5)
+        exp_x = b3.x() + 156
+        check(f"{edge} 窄条中心贴边且水平对齐锚点",
+              abs(bc3.x() - exp_x) <= 1 and abs(bc3.y() - exp_y) <= 1
+              and b3._dock_x == b3.x() + 156,
+              f"bc={bc3} expect=({exp_x},{exp_y}) dock_x={b3._dock_x}")
+        check(f"{edge} 文字框在屏幕内",
+              b3.x() + b3._edit.x() >= L and b3.x() + b3._edit.x() + b3._edit.width() <= R,
+              f"edit_x={b3.x() + b3._edit.x()}")
+
+        # 展开态沿边横向滑动 40px
+        base_x, base_y = b3.x(), b3.y()
+        dx = 40 if base_x + 40 <= R - 312 else -40
+        press(b3, bc3)
+        move(b3, QPoint(bc3.x() + dx, bc3.y()))
+        app.processEvents()
+        check(f"{edge} 展开态沿边滑动",
+              b3.x() == base_x + dx and b3.y() == base_y and b3._dock_edge == edge
+              and b3._main.paint_mode == "strip",
+              f"pos=({b3.x()},{b3.y()}) base=({base_x},{base_y}) edge={b3._dock_edge}")
+        release(b3, QPoint(bc3.x() + dx, bc3.y()))
+        app.processEvents()
+        check(f"{edge} 展开态滑动松手发一次位置信号",
+              len(em3) == 1, f"{len(em3)} 次")
+        bc3 = QPoint(int(round(b3._visible_strip_center()[0])), int(round(b3._visible_strip_center()[1])))
+        # 向内垂直拖动 → 解除停靠，锚点不跳
+        inward = 40 if edge == "top" else -40
+        press(b3, bc3)
+        move(b3, QPoint(bc3.x(), bc3.y() + inward))
+        app.processEvents()
+        bc3_after = QPoint(int(round(anchor_center_screen(b3).x())),
+                           int(round(anchor_center_screen(b3).y())))
+        check(f"{edge} 展开态向内拖动解除停靠且锚点不跳",
+              b3._dock_edge is None and b3._has_text
+              and bc3_after.x() == bc3.x() and bc3_after.y() == bc3.y() + inward,
+              f"edge={b3._dock_edge} {bc3} -> {bc3_after}")
+        release(b3, QPoint(bc3.x(), bc3.y() + inward))
+        app.processEvents()
+        close_ball(b3)
+
+        # 展开后清空 → 收回横向窄条
+        b4 = FloatingBallWindow()
+        b4.load_pos(0, 0, edge, -1, app.primaryScreen().name(), dx0)
+        b4.show()
+        app.processEvents()
+        OPEN_WINDOWS.append(b4)
+        b4._show("待清空")
+        app.processEvents()
+        em4 = []
+        b4.position_changed.connect(lambda: em4.append(1))
+        dock_x_before = b4._dock_x
+        b4._on_clear()
+        app.processEvents()
+        flush4 = (b4.y() == T) if edge == "top" else (b4.y() + b4.height() == B)
+        check(f"{edge} 清空收回横向窄条并保持锚点",
+              b4._docked and b4.width() == win_w and b4.height() == win_h
+              and flush4 and abs(b4._dock_x - dock_x_before) <= 1 and len(em4) == 1,
+              f"docked={b4._docked} size=({b4.width()},{b4.height()}) dock_x={b4._dock_x} vs {dock_x_before}")
+        close_ball(b4)
+
+
+def case_tb_strip_click_undock():
+    print("\n[用例] 上/下边缘窄条点击展开为自由圆球")
+    scr = app.primaryScreen().availableGeometry()
+    L, T = scr.left(), scr.top()
+    R, B = L + scr.width(), T + scr.height()
+    for edge in ("top", "bottom"):
+        b = new_ball()
+        dock_tb(b, edge, scr)
+        emitted = []
+        b.position_changed.connect(lambda: emitted.append(1))
+        c = QPoint(int(round(b._visible_strip_center()[0])), int(round(b._visible_strip_center()[1])))
+        press(b, c)
+        release(b, c)
+        check(f"{edge} 点击进入展开动画",
+              b._dock_anim is not None and b._dock_anim["kind"] == "undock")
+        wait_anim_done(b)
+        check(f"{edge} 点击后回到自由圆球且干净",
+              not b._docked and b._dock_edge is None and b.width() == 88
+              and b.height() == 88 and len(emitted) == 1
+              and b.save_state()[2] == "",
+              f"docked={b._docked} edge={b._dock_edge} size=({b.width()},{b.height()}) em={len(emitted)}")
+        close_ball(b)
 
 
 def case_persist_no_disk_during_anim():
@@ -868,15 +1267,19 @@ def main():
         case_jelly()
         case_drag_magnet_no_drift()
         case_dock_right_and_restore()
+        case_dock_top_bottom()
+        case_tb_strip_click_undock()
         case_free_release_spring()
         case_hover()
         case_strip_click_undock()
         case_strip_peel()
+        case_strip_vertical_slide()
         case_text_anchor_right()
         case_text_anchor_left()
         case_left_anchor_relayout_and_drag()
         case_invalid_dock_config()
         case_drag_from_docked_text_undocks()
+        case_expanded_vertical_slide()
         case_persist_no_disk_during_anim()
         case_paint_modes()
     finally:

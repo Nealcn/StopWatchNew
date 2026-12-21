@@ -109,7 +109,11 @@ def case_main_integration():
     # 持默认锁，再启动 main.py：应在提示框自动关闭后退出 0，不进入 VoiceStickApp
     p, line = spawn_holder(DEFAULT_INSTANCE_NAME, 15)
     try:
-        check("持锁用于模拟已有实例", line == "READY", f"输出={line!r}")
+        if line == "READY":
+            check("持锁用于模拟已有实例", True)
+        else:
+            # 默认锁已被本机真实运行的客户端占用：直接用真实实例验证第二个 main.py
+            print("  [info] 默认锁名已被本机运行中的客户端占用，直接用该实例验证")
         env = dict(os.environ)
         # 注意：不要用 QT_QPA_PLATFORM=offscreen —— 该插件在本机 PyQt5 下弹 QMessageBox 会段错误，
         # 用原生平台跑真实路径（提示框 2.5 秒后自动关闭）

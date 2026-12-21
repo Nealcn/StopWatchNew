@@ -119,7 +119,7 @@ class VoiceStickApp:
         self._floatball.load_pos(
             self._config.floatball_x, self._config.floatball_y,
             self._config.floatball_dock_edge, self._config.floatball_dock_y,
-            self._config.floatball_dock_screen,
+            self._config.floatball_dock_screen, self._config.floatball_dock_x,
         )
         self._floatball.show()
         self._coordinator.on_status("启动中…")
@@ -423,12 +423,13 @@ class VoiceStickApp:
             return LLMTranslationResult("", error=f"翻译失败: {e}")
 
     def _save_floatball_pos(self):
-        x, y, edge, dock_y, dock_screen = self._floatball.save_state()
+        x, y, edge, dock_y, dock_screen, dock_x = self._floatball.save_state()
         self._config.floatball_x = x
         self._config.floatball_y = y
         self._config.floatball_dock_edge = edge
         self._config.floatball_dock_y = dock_y
         self._config.floatball_dock_screen = dock_screen
+        self._config.floatball_dock_x = dock_x
         self._config.save()
 
 
