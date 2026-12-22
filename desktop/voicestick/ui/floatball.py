@@ -187,7 +187,6 @@ PULSE_COLOR_RECORDING = QColor(255, 120, 70)
 PULSE_COLOR_THINKING = QColor(155, 123, 255)
 PULSE_MS_RECORDING = 500
 PULSE_MS_THINKING = 900
-PULSE_MS_OFFLINE = 1600
 
 # ---- cross-thread bridge ----
 class _Bridge(QObject):
@@ -617,17 +616,18 @@ class FloatingBallWindow(QWidget):
             self._start_pulse(PULSE_COLOR_RECORDING, PULSE_MS_RECORDING, "recording")
         elif kind == "thinking":
             self._start_pulse(PULSE_COLOR_THINKING, PULSE_MS_THINKING, "thinking")
-        elif kind == "offline":
-            self._start_pulse(c, PULSE_MS_OFFLINE, "offline")
         else:
             self._stop_pulse()
+        if kind == "offline":
+            # 离线态边框透明度由呼吸正弦平滑驱动（复用 _breath_timer，不再 1600ms 跳变）
+            self._apply_offline_border(self._main._breath)
         self._sync_breath()
 
-    # ---- 待机形体呼吸（已连接 + 就绪；窄条长短 / 小球胀缩）----
+    # ---- 待机形体呼吸（就绪 / 离线空闲均运行；窄条长短 / 小球胀缩）----
 
     def _breath_wanted(self):
-        """当前是否应该运行待机呼吸；拖拽/停靠变形/非就绪状态一律暂停"""
-        if not self._ble_connected or self._llm_busy:
+        """当前是否应该运行待机呼吸；就绪与离线空闲均运行，拖拽/停靠变形/其它状态暂停"""
+        if self._llm_busy:
             return False
         if self._drag_mode is not None:
             return False
@@ -637,7 +637,7 @@ class FloatingBallWindow(QWidget):
             return False
         if not self.isVisible():
             return False
-        return self._status_kind(self._last_status) == "ready"
+        return self._status_kind(self._last_status) in ("ready", "offline")
 
     def _sync_breath(self):
         """按当前状态启停待机呼吸定时器（暂停时先渐出到 0 再停表，不空转）"""
@@ -665,14 +665,26 @@ class FloatingBallWindow(QWidget):
             self._breath_env = min(1.0, self._breath_env + step)
         else:
             self._breath_env = max(0.0, self._breath_env - step)
+        offline = self._status_kind(self._last_status) == "offline"
         if not self._breath_active and self._breath_env <= 0.0:
             self._breath_timer.stop()
             self._main.set_breath(0.0)
+            if offline:
+                self._apply_offline_border(0.0)
             return
         self._breath_phase = (self._breath_phase + dt_ms) % BREATH_PERIOD_MS
         value = (math.sin(2.0 * math.pi * self._breath_phase / BREATH_PERIOD_MS)
                  * self._breath_env)
         self._main.set_breath(value)
+        if offline:
+            self._apply_offline_border(value)
+
+    def _apply_offline_border(self, value):
+        """离线态边框：与形体呼吸同相位的正弦透明度（100~200），替代原来的跳变脉冲"""
+        r, g, b, _ = offline_rgba(self._theme_key)
+        c = QColor(r, g, b)
+        c.setAlpha(int(round(150.0 + 50.0 * _clampf(value, -1.0, 1.0))))
+        self._main.set_border(c)
 
     def _start_pulse(self, rgb, ms, kind):
         pc = QColor(rgb)

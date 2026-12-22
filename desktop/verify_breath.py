@@ -199,12 +199,36 @@ def case_ball_breath():
     check("松手后恢复呼吸", b._breath_active)
 
     b.set_connected(False)
-    check("断开连接受阻（离线只保留边框慢呼吸）", not b._breath_active)
-    pump(420)
-    check("断开后呼吸定时器停止且归零",
-          not b._breath_timer.isActive() and b._main._breath == 0.0)
+    check("断开连接后仍以同幅度运行待机呼吸（离线不再停表）",
+          b._breath_active and b._breath_timer.isActive()
+          and not b._pulse.isActive(),
+          f"active={b._breath_active} timer={b._breath_timer.isActive()} "
+          f"pulse={b._pulse.isActive()}")
+    # 离线边框透明度随呼吸正弦平滑变化（不再是 100/200 跳变）
+    b._breath_timer.stop()
+    b._breath_active = True
+    b._breath_env = 1.0
+    b._main.set_blink(1.0)
+    alphas = []
+    for phase_v in (0.0, BREATH_PERIOD_MS / 4.0, BREATH_PERIOD_MS * 3.0 / 4.0):
+        b._breath_phase = phase_v
+        b._breath_clock.restart()
+        b._breath_tick()
+        alphas.append(b._main._border.alpha() if b._main._border else -1)
+    check("离线边框透明度随呼吸平滑变化（约 150 → 200 → 100）",
+          146 <= alphas[0] <= 154 and 195 <= alphas[1] <= 201
+          and 99 <= alphas[2] <= 105,
+          f"alphas={alphas}")
+    check("离线边框颜色取自当前主题雾面离线色",
+          b._main._border is not None
+          and (b._main._border.rgb() & 0xFFFFFF)
+          == (b._main._color.rgb() & 0xFFFFFF),
+          f"border={b._main._border.rgb() if b._main._border else None} "
+          f"color={b._main._color.rgb()}")
     b.set_connected(True)
-    check("重新连接恢复呼吸", b._breath_active and b._breath_timer.isActive())
+    check("重新连接恢复呼吸并清除离线边框",
+          b._breath_active and b._breath_timer.isActive()
+          and b._main._border is None)
 
     b.hide()
     app.processEvents()
@@ -313,9 +337,11 @@ def case_idle_cost():
     print("\n[用例] 静止/非就绪时无额外定时器空转")
     scr = app.primaryScreen().availableGeometry()
     b = new_ball(scr.left() + 260, scr.top() + 260)
-    # 未连接默认不呼吸
-    check("未连接空闲：不启动呼吸定时器",
-          not b._breath_timer.isActive() and not b._breath_active)
+    # 未连接默认同样运行待机呼吸（幅度与连接时一致）
+    check("未连接空闲：同样运行待机形体呼吸（与连接时同幅度）",
+          b._breath_timer.isActive() and b._breath_active
+          and b._breath_timer.interval() == 40,
+          f"active={b._breath_active} timer={b._breath_timer.isActive()}")
     check("未连接空闲：弹簧动画定时器也停止", not b._anim_timer.isActive())
     b.set_connected(True)
     app.processEvents()
