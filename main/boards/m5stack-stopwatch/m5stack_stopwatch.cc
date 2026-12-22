@@ -475,7 +475,13 @@ private:
                 voice_input_.OnRecordButtonUp();
             }
         });
-        button2_.OnPressUp([this]() { btn2_down_us_ = 0; });
+        button2_.OnPressUp([this]() {
+            btn2_down_us_ = 0;
+            // 语音输入：松开按键 2 立即清除（不等 180ms 单击判定；快速连按/长按也能生效）
+            if (voice_input_.IsActive()) {
+                voice_input_.ClearRecording();
+            }
+        });
 
         // Button1: 语音/表盘模式屏蔽单击；主页面时进入对话；否则 wake / toggle conversation
         button1_.OnClick([this]() {
@@ -505,8 +511,7 @@ private:
                 return;
             }
             if (voice_input_.IsActive()) {
-                // 语音输入模式：B 键 = 清除当前录音
-                voice_input_.ClearRecording();
+                // 语音输入模式：按键 2 的清除已在 OnPressUp 里立即处理，这里不再重复触发
                 return;
             }
             if (watch_face_.IsActive()) {

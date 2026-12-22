@@ -40,6 +40,9 @@ public:
     virtual Theme* GetTheme() { return current_theme_; }
     virtual void UpdateStatusBar(bool update_all = false);
     virtual void SetPowerSaveMode(bool on);
+    // 整屏被不透明页面盖住 / 息屏时暂停底层动态渲染（土豆脸、HUD），避免后台 20fps 空转。
+    // 默认空实现；支持暂停的显示在子类覆写。
+    virtual void SetRenderPaused(bool paused) { (void)paused; }
     virtual void SetupUI() { 
         setup_ui_called_ = true;
     }

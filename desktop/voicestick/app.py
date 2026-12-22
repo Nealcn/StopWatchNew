@@ -78,6 +78,7 @@ class VoiceStickApp:
             polish_cb=self._polish_text,
             translate_cb=self._translate_text,
         )
+        self._floatball.set_clear_callback(self._cancel_active_session)
         # 「成稿」按钮与自动成稿共用同一个开关：关掉 LLM 成稿就一并隐藏按钮
         self._floatball.set_polish_enabled(self._config.enable_auto_polish)
         self._floatball.set_translate_enabled(self._config.enable_translation)
@@ -368,6 +369,16 @@ class VoiceStickApp:
     def _on_session_cancelled(self):
         """会话被取消（右键清除）：清空悬浮球文字"""
         self._floatball.clear_text()
+
+    def _cancel_active_session(self):
+        """悬浮球「清除」按钮：同步取消在途识别/成稿并通知手表回待机"""
+        loop = self._loop
+        if loop is None:
+            return
+        try:
+            loop.call_soon_threadsafe(self._coordinator.cancel_active)
+        except Exception:
+            pass
 
     def _on_ble_connected(self, device_name: str):
         """BLE 连接回调 — asyncio 线程。仅做非 Qt 逻辑，UI 经主桥转发"""

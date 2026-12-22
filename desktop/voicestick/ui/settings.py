@@ -1,12 +1,12 @@
 """设置对话框 — 分组模块化排版"""
 from PyQt5.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout,
+    QApplication, QDialog, QVBoxLayout, QHBoxLayout,
     QLineEdit, QTextEdit, QCheckBox, QPushButton,
     QLabel, QGroupBox, QWidget, QComboBox,
     QScrollArea, QFrame, QSizePolicy,
 )
 from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QPainter, QColor, QPen
+from PyQt5.QtGui import QPainter, QColor, QPen, QCursor
 from ..config import AppConfig, TRANSLATION_STYLES, normalize_translation_style
 from ..themes import BALL_THEMES, DEFAULT_THEME, normalize_theme_key, theme_rgba
 
@@ -70,9 +70,29 @@ class SettingsDialog(QDialog):
         self._config = config
         self._changed = False
         self.setWindowTitle("VoiceStick 设置")
-        # 可调整大小 + 内容区滚动，避免固定尺寸把控件压扁/裁切
-        self.setMinimumSize(620, 520)
-        self.resize(660, 820)
+        # 可调整大小 + 内容区滚动；初始尺寸按屏幕可用区域夹取，避免在
+        # 小屏 / 125% 等高缩放下（如 816 逻辑高度）窗口上下超出屏幕、
+        # 底部保存/取消按钮看不见。
+        screen = None
+        if parent is not None and hasattr(parent, "screen"):
+            screen = parent.screen()
+        if screen is None:
+            screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen is not None else None
+        if avail is not None:
+            # 上下预留标题栏与边距空间；内容区自带滚动条，压缩高度不丢控件
+            max_w = max(480, avail.width() - 64)
+            max_h = max(360, avail.height() - 72)
+            w = min(660, max_w)
+            h = min(820, max_h)
+            x = avail.x() + max(0, (avail.width() - w) // 2)
+            y = avail.y() + 36 + max(0, (avail.height() - 72 - h) // 2)
+        else:
+            w, h, x, y = 660, 820, 0, 0
+        self.setMinimumSize(min(620, w), min(520, h))
+        self.resize(w, h)
+        if avail is not None:
+            self.move(x, y)
         self._setup_ui()
 
     # ---- 统一样式 ----

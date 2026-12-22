@@ -296,6 +296,8 @@ class FloatingBallWindow(QWidget):
         # LLM callbacks (set externally by app.py)
         self._polish_cb = None
         self._translate_cb = None
+        # 清除按钮回调（set externally by app.py）：同步取消在途会话，防止旧结果稍后重现
+        self._clear_cb = None
         # 手动 LLM 调用在后台线程跑，避免阻塞 UI
         self._llm_busy = False
         self._llm_seq = 0
@@ -456,6 +458,10 @@ class FloatingBallWindow(QWidget):
         """Set async callbacks for polish and translate"""
         self._polish_cb = polish_cb
         self._translate_cb = translate_cb
+
+    def set_clear_callback(self, cb):
+        """「清除」按钮回调（由 app.py 注入，用来取消在途会话）"""
+        self._clear_cb = cb
 
     def set_polish_enabled(self, enabled: bool):
         """设置页「自动成稿」开关——关闭后不展示「成稿」按钮"""
@@ -2008,6 +2014,11 @@ class FloatingBallWindow(QWidget):
             self._flush_pending_text()
         if label == "清除":
             self.clear_text()
+            if self._clear_cb:
+                try:
+                    self._clear_cb()
+                except Exception:
+                    pass
             return
         t = self._edit.toPlainText().strip()
         if label == "复制":

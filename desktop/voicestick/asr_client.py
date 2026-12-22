@@ -137,16 +137,18 @@ class AsrClient:
         self._muxer.reset()
 
     async def stop(self):
-        """关闭连接"""
-        self._running = False
-        if self._task:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-            self._task = None
-        await self._cleanup()
+        """关闭连接（与 start_session 用同一把锁串行化：清除后立刻重新录音时，
+        stop 不会误关新会话的 WebSocket）"""
+        async with self._start_lock:
+            self._running = False
+            if self._task:
+                self._task.cancel()
+                try:
+                    await self._task
+                except asyncio.CancelledError:
+                    pass
+                self._task = None
+            await self._cleanup()
 
     async def send_audio(self, opus_data: bytes, is_last: bool = False):
         if not self._ws or self._ws.closed or not self._running:

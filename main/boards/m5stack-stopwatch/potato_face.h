@@ -888,12 +888,12 @@ public:
         if (on) {
             if (!avatar_.EnableHud()) return false;
             SetHudCleanModeLocked(true);
-            avatar_.SetPaused(power_save_);
+            avatar_.SetPaused(power_save_ || render_paused_);
             return true;
         }
         avatar_.DisableHud();
         SetHudCleanModeLocked(false);
-        avatar_.SetPaused(false);
+        avatar_.SetPaused(render_paused_);
         return true;
     }
 
@@ -908,7 +908,14 @@ public:
         RoundLcdDisplay::SetPowerSaveMode(on);
         DisplayLockGuard lock(this);
         power_save_ = on;
-        avatar_.SetPaused(on && avatar_.HudMode());
+        avatar_.SetPaused(render_paused_ || (power_save_ && avatar_.HudMode()));
+    }
+
+    // 全屏页面（如语音输入）盖住表情脸/HUD 时暂停底层 20fps 画布渲染，退出后恢复
+    void SetRenderPaused(bool paused) override {
+        DisplayLockGuard lock(this);
+        render_paused_ = paused;
+        avatar_.SetPaused(render_paused_ || (power_save_ && avatar_.HudMode()));
     }
 
 private:
@@ -931,6 +938,7 @@ private:
     shizhou_avatar::LvglAvatar avatar_;
     lv_timer_t* touch_timer_ = nullptr;
     bool power_save_ = false;
+    bool render_paused_ = false;  // 被全屏页面遮挡时暂停底层画布（土豆脸/HUD）
 
     void SetEmotion(const char* emotion) override {
         RoundLcdDisplay::SetEmotion(emotion);

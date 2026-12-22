@@ -1,12 +1,15 @@
-// 语音输入模式（VoiceCube 兼容）：按住说话 → 云 ASR → 屏上预览 → 确认后桌面端粘贴
+// 语音输入模式（VoiceCube 兼容）：按住说话 → 云 ASR → 桌面端成稿/复制
+// 手表端不预览文字：用 待机/录音/识别/完成/失败 状态反馈 + 触摸手势（按住球说话、上滑取消）
 // 协议参考 D:\stopwatch 的 app_voicecube + ble_voice（Nealcn/VoiceCube 兼容）
 #ifndef _VOICE_INPUT_H_
 #define _VOICE_INPUT_H_
 
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <functional>
+#include <string>
 
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -14,6 +17,7 @@
 #include <freertos/task.h>
 
 #include <lvgl.h>
+#include <cJSON.h>
 
 #include "board.h"
 #include "application.h"
@@ -27,6 +31,13 @@
 
 // 中文字体（已编译进固件）
 LV_FONT_DECLARE(font_puhui_basic_20_4);
+
+namespace voice_input_detail {
+// 图标折线点（相对 80x80 图标容器）
+static const lv_point_precise_t kCheckPts[] = {{16, 40}, {32, 56}, {62, 24}};
+static const lv_point_precise_t kCrossAPts[] = {{20, 20}, {60, 60}};
+static const lv_point_precise_t kCrossBPts[] = {{60, 20}, {20, 60}};
+}  // namespace voice_input_detail
 
 class VoiceInputApp {
 public:
@@ -47,8 +58,17 @@ public:
         framework::BleVoice::get().setConnectCallback([this](bool connected) {
             // 连接状态变化 → 主任务更新 UI（NimBLE 任务上下文，不可直接操作 LVGL）
             Application::GetInstance().Schedule([this, connected]() {
-                if (active_.load() && state_ == State::Idle) {
-                    SetState(State::Idle); // 触发 UI 刷新（Idle 文案按连接状态显示）
+                if (!active_.load()) return;
+                if (connected) {
+                    if (state_.load() == State::Idle) RefreshUI();
+                    return;
+                }
+                // 蓝牙断开：进行中的录音/识别不可能完成，回到待机（不发 cancel，链路已断）
+                State s = state_.load();
+                if (s == State::Rec || s == State::Asr) {
+                    CancelCurrent(false);
+                } else {
+                    RefreshUI();  // 更新顶部连接胶囊为 Waiting for PC
                 }
             });
         });
@@ -60,6 +80,9 @@ public:
             CreateUI();
         }
 
+        // 全屏黑色面板已完全盖住底层表情脸/HUD：暂停其 20fps 画布重绘（省电/减 CPU/QSPI 刷屏）
+        Board::GetInstance().GetDisplay()->SetRenderPaused(true);
+
         active_.store(true);
         SetState(State::Idle);
         ESP_LOGI(TAG, "Voice input mode entered");
@@ -67,9 +90,19 @@ public:
 
     void Exit() {
         if (!active_.load()) return;
-        StopRecording();
+        // 录音/识别进行中退出页面：取消本轮会话，避免离开后桌面端再弹出结果
+        // （Done/Error 是已完成的反馈态，不取消，避免误清桌面端已复制的文字）
+        State s = state_.load();
+        if (s == State::Rec || s == State::Asr) {
+            CancelCurrent(true);
+        }
+        // 等录音任务收尾（最多 300ms），确保 codec 输入关闭
+        for (int i = 0; i < 30 && record_task_ != nullptr; ++i) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
         framework::BleVoice::get().stopAdvertising();
         framework::BleVoice::get().setControlCallback(nullptr);
+        framework::BleVoice::get().setConnectCallback(nullptr);
         auto& app = Application::GetInstance();
         // 退出语音输入模式：解除小智链路的「只收不发」限制（顺带清 mic 独占标记）
         app.SetVoiceInputMode(false);
@@ -81,6 +114,8 @@ public:
             DisplayLockGuard lock(Board::GetInstance().GetDisplay());
             DestroyUI();
         }
+        Board::GetInstance().GetDisplay()->SetRenderPaused(false);
+        state_.store(State::Idle);
         active_.store(false);
         ESP_LOGI(TAG, "Voice input mode exited");
     }
@@ -90,35 +125,27 @@ public:
     // 按住说话（按键 1 按下/松开）
     void OnRecordButtonDown() {
         if (!active_.load()) return;
-        if (state_ == State::Rec) return;
-        if (state_ == State::Preview || state_ == State::Pasting) return; // 预览确认中不打断
+        if (state_.load() != State::Idle) return;
         StartRecording();
     }
 
     void OnRecordButtonUp() {
         if (!active_.load()) return;
-        if (state_ == State::Rec) {
+        if (state_.load() == State::Rec) {
             StopRecording();
         }
     }
 
-    // 清除当前录音/预览（按键 2）：终止录音并回到 Idle，通知桌面端取消本轮会话
+    // 清除（按键 2）：终止本轮录音/识别并通知桌面端取消清空文字；
+    // 空闲态也发送 cancel_session，用于清掉桌面端上次残留的结果文字
     void ClearRecording() {
         if (!active_.load()) return;
-        if (state_ == State::Idle) return;
-        if (state_ == State::Rec) {
-            // 优雅停止：置标志让 RecordLoop 在下一次循环退出并自行清理
-            // （codec 关闭/编码器释放/结束帧）。不要 vTaskDelete——
-            // 任务可能正卡在 I2S 读取或 BLE 通知中途，直接删除会泄漏
-            // codec/编码器句柄，甚至打断 NimBLE 通知导致连接异常。
-            record_stop_.store(true);
+        if (state_.load() == State::Idle) {
+            framework::BleVoice::get().sendStateJson("{\"event\":\"cancel_session\"}");
+            return;
         }
-        // 发送 cancel_session 事件，通知桌面端终止 ASR 并清空文字
-        framework::BleVoice::get().sendStateJson("{\"event\":\"cancel_session\"}");
-        preview_text_.clear();
-        SetState(State::Idle);
+        CancelCurrent(true);
     }
-
 
     // 完整中文字体（assets 加载的 font_puhui_common_20_4.bin，6649 字）；
     // basic 版（800 字）缺常用字（如"识别"的"识/别"）会显示空白
@@ -134,8 +161,7 @@ public:
 private:
     static constexpr const char* TAG = "VoiceInput";
 
-
-    enum class State : uint8_t { Idle, Rec, Asr, Preview, Pasting };
+    enum class State : uint8_t { Idle, Rec, Asr, Done, Error };
 
     static constexpr int kChunkMs = 100;          // 录音块 100ms
     static constexpr int kSrcChunkSamples = 2400; // 24k * 100ms
@@ -144,33 +170,92 @@ private:
     static constexpr uint8_t kFlagStart = 0x01;
     static constexpr uint8_t kFlagEnd = 0x02;
 
+    // 状态时序
+    static constexpr uint32_t kAsrTimeoutMs = 20000;  // 桌面端无响应兜底
+    static constexpr uint32_t kDoneHoldMs   = 1200;   // Copied 展示时长
+    static constexpr uint32_t kErrorHoldMs  = 1500;   // Failed 展示时长
+    // 上滑取消手势：上滑 ≥80px 进入取消区，滑回 ≤70px 恢复（10px 滞回）
+    static constexpr int kSlideCancelPx = 80;
+    static constexpr int kSlideResumePx = 70;
+    // 电平环 12 段：中心角 15° + 30°*i（避开 0° 跨越，LVGL arc 角度需在 [0,360] 内）
+    static constexpr int kRingArcSize  = 200;
+    static constexpr int kOrbSize      = 136;
+
+    // 颜色（与设计草图一致）
+    static constexpr uint32_t kColorIce       = 0x78DCFF;
+    static constexpr uint32_t kColorCoral     = 0xFF7846;
+    static constexpr uint32_t kColorPurple    = 0x9B7BFF;
+    static constexpr uint32_t kColorGreen     = 0x32C878;
+    static constexpr uint32_t kColorRed       = 0xFF4D4F;
+    static constexpr uint32_t kColorMute      = 0x6B7686;
+    static constexpr uint32_t kColorDim       = 0x9AA5B5;
+    static constexpr uint32_t kColorText      = 0xDDE5EC;
+    static constexpr uint32_t kColorOffline   = 0x5A616C;
+    static constexpr uint32_t kColorCoralDim  = 0x684846;
+    static constexpr uint32_t kColorCancelTxt = 0xFF968C;
+    static constexpr uint32_t kColorPillBg    = 0x12161A;
+    static constexpr uint32_t kColorPillEdge  = 0x2E3A42;
+    static constexpr uint32_t kColorBtnBg     = 0x14161B;
+    static constexpr uint32_t kColorBtnEdge   = 0x484E58;
+    static constexpr uint32_t kColorBtnText   = 0xCDD5DE;
+
     // ---- UI ----
     lv_obj_t* panel_ = nullptr;
+    lv_obj_t* conn_pill_ = nullptr;
+    lv_obj_t* conn_dot_ = nullptr;
+    lv_obj_t* conn_label_ = nullptr;
+    lv_obj_t* orb_holder_ = nullptr;    // 260x260 透明容器（环 + 球 + 图标）
+    lv_obj_t* ring_arcs_[12] = {};      // 12 段电平环
+    lv_obj_t* orb_ = nullptr;           // 中心呼吸球
+    lv_obj_t* orb_highlight_ = nullptr;
+    lv_obj_t* mic_group_ = nullptr;     // 麦克风图标组
+    lv_obj_t* icon_group_ = nullptr;    // 完成/失败图标组
+    lv_obj_t* check_line_ = nullptr;
+    lv_obj_t* cross_a_ = nullptr;
+    lv_obj_t* cross_b_ = nullptr;
+    lv_obj_t* orb_touch_ = nullptr;     // 透明触摸命中层（260x260，盖在图形上）
     lv_obj_t* status_label_ = nullptr;
-    lv_obj_t* mic_group_ = nullptr;      // 环形点波图形组（中心圆 + 环绕圆点）
-    lv_obj_t* mic_core_ = nullptr;       // 中心圆
-    lv_obj_t* mic_dots_[12] = {};        // 环绕圆点（环形点波动画）
-    int32_t wave_phase_ = 0;             // 点波动画相位
-    lv_timer_t* wave_timer_ = nullptr;   // 点波动画定时器
-    lv_obj_t* preview_card_ = nullptr;
-    lv_obj_t* preview_label_ = nullptr;
     lv_obj_t* hint_label_ = nullptr;
-    lv_obj_t* confirm_btn_ = nullptr;
     lv_obj_t* cancel_btn_ = nullptr;
+    lv_obj_t* cancel_label_ = nullptr;
+    lv_timer_t* wave_timer_ = nullptr;   // 50ms 电平环动画（仅 Rec/Asr 运行）
+    lv_timer_t* state_timer_ = nullptr;  // 单次状态定时器（Asr 超时 / Done / Error 自动回待机）
+    int32_t wave_phase_ = 0;
+
+    // 触摸手势
+    lv_point_t touch_start_{0, 0};
+    std::atomic<bool> touch_armed_{false};
+    std::atomic<bool> cancel_armed_{false};
 
     // ---- 录音 ----
     TaskHandle_t record_task_ = nullptr;
     std::atomic<bool> record_stop_{false};
+    std::atomic<bool> record_cancelled_{false};
     uint32_t session_id_ = 0;
     uint32_t seq_ = 0;
     int64_t record_start_us_ = 0;
     void* opus_enc_ = nullptr;
     void* rate_cvt_ = nullptr;
 
-    State state_ = State::Idle;
+    std::atomic<State> state_{State::Idle};
     std::atomic<bool> active_{false};
-    std::string preview_text_;
 
+    // ---- 颜色小工具 ----
+    static uint32_t MixColor(uint32_t a, uint32_t b, int b_pct) {
+        uint32_t ar = (a >> 16) & 0xFF, ag = (a >> 8) & 0xFF, ab = a & 0xFF;
+        uint32_t br = (b >> 16) & 0xFF, bg = (b >> 8) & 0xFF, bb = b & 0xFF;
+        uint32_t r = (ar * (100 - b_pct) + br * b_pct) / 100;
+        uint32_t g = (ag * (100 - b_pct) + bg * b_pct) / 100;
+        uint32_t bl = (ab * (100 - b_pct) + bb * b_pct) / 100;
+        return (r << 16) | (g << 8) | bl;
+    }
+
+    static void MakeDecorative(lv_obj_t* obj) {
+        lv_obj_clear_flag(obj, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
+    }
+
+    // ---- UI 创建 ----
     void CreateUI() {
         lv_obj_t* screen = lv_screen_active();
         panel_ = lv_obj_create(screen);
@@ -181,100 +266,222 @@ private:
         lv_obj_set_style_radius(panel_, 0, 0);
         lv_obj_clear_flag(panel_, LV_OBJ_FLAG_SCROLLABLE);
 
-        status_label_ = lv_label_create(panel_);
-        lv_obj_align(status_label_, LV_ALIGN_CENTER, 0, 120);
-        lv_obj_set_width(status_label_, 320);
-        lv_obj_set_style_text_align(status_label_, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_set_style_text_font(status_label_, GetTextFont(), 0);
-        lv_obj_set_style_text_color(status_label_, lv_color_hex(0x9AA5B5), 0);
+        // ---- 顶部连接胶囊 ----
+        conn_pill_ = lv_obj_create(panel_);
+        MakeDecorative(conn_pill_);
+        lv_obj_set_size(conn_pill_, 190, 28);
+        lv_obj_align(conn_pill_, LV_ALIGN_CENTER, 0, -169);  // 中心 y=64
+        lv_obj_set_style_bg_color(conn_pill_, lv_color_hex(kColorPillBg), 0);
+        lv_obj_set_style_bg_opa(conn_pill_, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(conn_pill_, 1, 0);
+        lv_obj_set_style_border_color(conn_pill_, lv_color_hex(kColorPillEdge), 0);
+        lv_obj_set_style_radius(conn_pill_, 14, 0);
+        lv_obj_set_style_pad_all(conn_pill_, 0, 0);
 
-        // 环形点波图形组（中心麦克风 + 12 个环绕圆点，录音时随麦克风电平起伏）
-        mic_group_ = lv_obj_create(panel_);
-        lv_obj_remove_style_all(mic_group_);
-        lv_obj_set_size(mic_group_, 260, 260);
-        lv_obj_align(mic_group_, LV_ALIGN_CENTER, 0, -30);
-        lv_obj_clear_flag(mic_group_, LV_OBJ_FLAG_SCROLLABLE);
+        conn_dot_ = lv_obj_create(conn_pill_);
+        MakeDecorative(conn_dot_);
+        lv_obj_set_size(conn_dot_, 7, 7);
+        lv_obj_set_pos(conn_dot_, 13, 10);
+        lv_obj_set_style_radius(conn_dot_, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_opa(conn_dot_, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(conn_dot_, lv_color_hex(kColorGreen), 0);
+        lv_obj_set_style_border_width(conn_dot_, 0, 0);
 
-        mic_core_ = lv_obj_create(mic_group_);
-        lv_obj_remove_style_all(mic_core_);
-        lv_obj_set_size(mic_core_, 140, 140);
-        lv_obj_center(mic_core_);
-        lv_obj_set_style_radius(mic_core_, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_opa(mic_core_, LV_OPA_COVER, 0);
+        conn_label_ = lv_label_create(conn_pill_);
+        lv_label_set_text(conn_label_, "Waiting for PC...");
+        lv_obj_set_style_text_font(conn_label_, &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_color(conn_label_, lv_color_hex(0xC8D2DC), 0);
+        lv_obj_align(conn_label_, LV_ALIGN_LEFT_MID, 24, 0);
+        lv_obj_set_width(conn_label_, 156);
+        lv_label_set_long_mode(conn_label_, LV_LABEL_LONG_MODE_DOTS);
 
-        for (int i = 0; i < 12; i++) {
-            mic_dots_[i] = lv_obj_create(mic_group_);
-            lv_obj_remove_style_all(mic_dots_[i]);
-            lv_obj_set_size(mic_dots_[i], 14, 14);
-            lv_obj_set_style_radius(mic_dots_[i], LV_RADIUS_CIRCLE, 0);
-            lv_obj_set_style_bg_opa(mic_dots_[i], LV_OPA_COVER, 0);
-            lv_obj_set_style_bg_color(mic_dots_[i], lv_color_hex(0x9AA5B5), 0);
-            // 初始位置：均布在半径 95 的圆环上（组中心 130,130）
-            double rad = i * (2.0 * 3.14159265 / 12.0);
-            lv_obj_set_pos(mic_dots_[i], (int)(130 + 95 * cos(rad) - 7), (int)(130 + 95 * sin(rad) - 7));
+        // ---- 中心图形容器（260x260，中心 y=205）----
+        orb_holder_ = lv_obj_create(panel_);
+        lv_obj_remove_style_all(orb_holder_);
+        MakeDecorative(orb_holder_);
+        lv_obj_set_size(orb_holder_, 260, 260);
+        lv_obj_align(orb_holder_, LV_ALIGN_CENTER, 0, -28);
+        lv_obj_clear_flag(orb_holder_, LV_OBJ_FLAG_SCROLLABLE);
+
+        // 12 段电平环（lv_arc，背景弧；隐藏 indicator / knob）
+        for (int i = 0; i < 12; ++i) {
+            lv_obj_t* arc = lv_arc_create(orb_holder_);
+            lv_obj_remove_style_all(arc);
+            MakeDecorative(arc);
+            lv_obj_set_size(arc, kRingArcSize, kRingArcSize);
+            lv_obj_align(arc, LV_ALIGN_CENTER, 0, 0);
+            lv_obj_set_style_arc_width(arc, 7, LV_PART_MAIN);
+            lv_obj_set_style_arc_rounded(arc, true, LV_PART_MAIN);
+            lv_obj_set_style_arc_color(arc, lv_color_hex(kColorIce), LV_PART_MAIN);
+            lv_obj_set_style_arc_opa(arc, LV_OPA_TRANSP, LV_PART_MAIN);
+            lv_obj_set_style_arc_width(arc, 0, LV_PART_INDICATOR);
+            lv_obj_set_style_arc_opa(arc, LV_OPA_TRANSP, LV_PART_INDICATOR);
+            lv_obj_set_style_arc_opa(arc, LV_OPA_TRANSP, LV_PART_KNOB);
+            lv_obj_set_style_bg_opa(arc, LV_OPA_TRANSP, LV_PART_KNOB);
+            lv_arc_set_bg_angles(arc, 15.0f, 20.0f);
+            lv_arc_set_angles(arc, 0, 0);
+            ring_arcs_[i] = arc;
         }
-        // 点波动画：50ms 一帧
-        wave_timer_ = lv_timer_create(&VoiceInputApp::WaveTimerCb, 50, this);
 
-        // 识别结果卡片（仅 Preview 态显示）
-        preview_card_ = lv_obj_create(panel_);
-        lv_obj_set_size(preview_card_, 340, 150);
-        lv_obj_align(preview_card_, LV_ALIGN_CENTER, 0, -30);
-        lv_obj_set_style_radius(preview_card_, 24, 0);
-        lv_obj_set_style_bg_color(preview_card_, lv_color_hex(0x1C1C1E), 0);
-        lv_obj_set_style_bg_opa(preview_card_, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(preview_card_, 1, 0);
-        lv_obj_set_style_border_color(preview_card_, lv_color_hex(0x2A2A2A), 0);
-        lv_obj_set_style_pad_all(preview_card_, 12, 0);
-        lv_obj_clear_flag(preview_card_, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_add_flag(preview_card_, LV_OBJ_FLAG_HIDDEN);
+        // 中心呼吸球：竖向渐变 + 状态色柔光
+        orb_ = lv_obj_create(orb_holder_);
+        lv_obj_remove_style_all(orb_);
+        MakeDecorative(orb_);
+        lv_obj_set_size(orb_, kOrbSize, kOrbSize);
+        lv_obj_align(orb_, LV_ALIGN_CENTER, 0, 0);
+        lv_obj_set_style_radius(orb_, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_opa(orb_, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(orb_, lv_color_hex(kColorIce), 0);
+        lv_obj_set_style_bg_grad_color(orb_, lv_color_hex(MixColor(kColorIce, 0xFFFFFF, 22)), 0);
+        lv_obj_set_style_bg_grad_dir(orb_, LV_GRAD_DIR_VER, 0);
+        lv_obj_set_style_shadow_width(orb_, 48, 0);
+        lv_obj_set_style_shadow_spread(orb_, 6, 0);
+        lv_obj_set_style_shadow_offset_x(orb_, 0, 0);
+        lv_obj_set_style_shadow_offset_y(orb_, 0, 0);
+        lv_obj_set_style_shadow_color(orb_, lv_color_hex(kColorIce), 0);
+        lv_obj_set_style_shadow_opa(orb_, 96, 0);
 
-        preview_label_ = lv_label_create(preview_card_);
-        lv_obj_set_width(preview_label_, 300);
-        lv_obj_align(preview_label_, LV_ALIGN_CENTER, 0, 0);
-        lv_obj_set_style_text_font(preview_label_, GetTextFont(), 0);
-        lv_obj_set_style_text_color(preview_label_, lv_color_hex(0xFFFFFF), 0);
-        lv_obj_set_style_text_align(preview_label_, LV_TEXT_ALIGN_CENTER, 0);
-        lv_label_set_long_mode(preview_label_, LV_LABEL_LONG_MODE_WRAP);
+        // 顶部高光
+        orb_highlight_ = lv_obj_create(orb_);
+        lv_obj_remove_style_all(orb_highlight_);
+        MakeDecorative(orb_highlight_);
+        lv_obj_set_size(orb_highlight_, 88, 60);
+        lv_obj_align(orb_highlight_, LV_ALIGN_CENTER, -16, -26);
+        lv_obj_set_style_radius(orb_highlight_, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(orb_highlight_, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_bg_opa(orb_highlight_, 24, 0);
 
-        // 提示文字
+        // 麦克风图标
+        mic_group_ = lv_obj_create(orb_);
+        lv_obj_remove_style_all(mic_group_);
+        MakeDecorative(mic_group_);
+        lv_obj_set_size(mic_group_, 120, 120);
+        lv_obj_align(mic_group_, LV_ALIGN_CENTER, 0, 0);
+
+        constexpr uint32_t kMicColor = 0x08141A;
+        lv_obj_t* mic_cap = lv_obj_create(mic_group_);
+        lv_obj_remove_style_all(mic_cap);
+        MakeDecorative(mic_cap);
+        lv_obj_set_size(mic_cap, 14, 26);
+        lv_obj_align(mic_cap, LV_ALIGN_CENTER, 0, -10);
+        lv_obj_set_style_radius(mic_cap, 7, 0);
+        lv_obj_set_style_bg_color(mic_cap, lv_color_hex(kMicColor), 0);
+        lv_obj_set_style_bg_opa(mic_cap, LV_OPA_COVER, 0);
+
+        lv_obj_t* mic_arc = lv_arc_create(mic_group_);
+        lv_obj_remove_style_all(mic_arc);
+        MakeDecorative(mic_arc);
+        lv_obj_set_size(mic_arc, 40, 40);
+        lv_obj_align(mic_arc, LV_ALIGN_CENTER, 0, 8);
+        lv_obj_set_style_arc_width(mic_arc, 4, LV_PART_MAIN);
+        lv_obj_set_style_arc_rounded(mic_arc, true, LV_PART_MAIN);
+        lv_obj_set_style_arc_color(mic_arc, lv_color_hex(kMicColor), LV_PART_MAIN);
+        lv_obj_set_style_arc_opa(mic_arc, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_arc_width(mic_arc, 0, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_opa(mic_arc, LV_OPA_TRANSP, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_opa(mic_arc, LV_OPA_TRANSP, LV_PART_KNOB);
+        lv_obj_set_style_bg_opa(mic_arc, LV_OPA_TRANSP, LV_PART_KNOB);
+        lv_arc_set_bg_angles(mic_arc, 20, 160);
+        lv_arc_set_angles(mic_arc, 0, 0);
+
+        lv_obj_t* mic_stem = lv_obj_create(mic_group_);
+        lv_obj_remove_style_all(mic_stem);
+        MakeDecorative(mic_stem);
+        lv_obj_set_size(mic_stem, 3, 9);
+        lv_obj_align(mic_stem, LV_ALIGN_CENTER, 0, 30);
+        lv_obj_set_style_bg_color(mic_stem, lv_color_hex(kMicColor), 0);
+        lv_obj_set_style_bg_opa(mic_stem, LV_OPA_COVER, 0);
+
+        lv_obj_t* mic_base = lv_obj_create(mic_group_);
+        lv_obj_remove_style_all(mic_base);
+        MakeDecorative(mic_base);
+        lv_obj_set_size(mic_base, 20, 3);
+        lv_obj_align(mic_base, LV_ALIGN_CENTER, 0, 36);
+        lv_obj_set_style_radius(mic_base, 2, 0);
+        lv_obj_set_style_bg_color(mic_base, lv_color_hex(kMicColor), 0);
+        lv_obj_set_style_bg_opa(mic_base, LV_OPA_COVER, 0);
+
+        // 完成 / 失败图标（lv_line 折线）
+        icon_group_ = lv_obj_create(orb_);
+        lv_obj_remove_style_all(icon_group_);
+        MakeDecorative(icon_group_);
+        lv_obj_set_size(icon_group_, 80, 80);
+        lv_obj_align(icon_group_, LV_ALIGN_CENTER, 0, 0);
+        lv_obj_add_flag(icon_group_, LV_OBJ_FLAG_HIDDEN);
+
+        auto make_line = [this](const lv_point_precise_t* pts, uint32_t n, uint32_t color) {
+            lv_obj_t* ln = lv_line_create(icon_group_);
+            MakeDecorative(ln);
+            lv_line_set_points(ln, pts, n);
+            lv_obj_set_pos(ln, 0, 0);
+            lv_obj_set_style_line_width(ln, 8, 0);
+            lv_obj_set_style_line_color(ln, lv_color_hex(color), 0);
+            lv_obj_set_style_line_rounded(ln, true, 0);
+            lv_obj_add_flag(ln, LV_OBJ_FLAG_HIDDEN);
+            return ln;
+        };
+        check_line_ = make_line(voice_input_detail::kCheckPts, 3, 0x0C281A);
+        cross_a_ = make_line(voice_input_detail::kCrossAPts, 2, 0x300A0C);
+        cross_b_ = make_line(voice_input_detail::kCrossBPts, 2, 0x300A0C);
+
+        // 透明触摸命中层（盖在图形之上，不遮挡视觉）
+        orb_touch_ = lv_obj_create(panel_);
+        lv_obj_remove_style_all(orb_touch_);
+        lv_obj_set_size(orb_touch_, 260, 260);
+        lv_obj_align(orb_touch_, LV_ALIGN_CENTER, 0, -28);
+        lv_obj_clear_flag(orb_touch_, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(orb_touch_, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(orb_touch_, &VoiceInputApp::OnOrbEventCb, LV_EVENT_ALL, this);
+
+        // ---- 文案 ----
+        status_label_ = lv_label_create(panel_);
+        lv_obj_set_style_text_font(status_label_, GetTextFont(), 0);
+        lv_obj_set_style_text_align(status_label_, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_color(status_label_, lv_color_hex(kColorText), 0);
+        lv_obj_set_width(status_label_, 360);
+        lv_label_set_text(status_label_, "");
+        lv_obj_align(status_label_, LV_ALIGN_CENTER, 0, 110);  // y=343
+
         hint_label_ = lv_label_create(panel_);
-        lv_obj_align(hint_label_, LV_ALIGN_CENTER, 0, 158);
-        lv_obj_set_width(hint_label_, 300);
+        lv_obj_set_style_text_font(hint_label_, &lv_font_montserrat_14, 0);
         lv_obj_set_style_text_align(hint_label_, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_set_style_text_font(hint_label_, GetTextFont(), 0);
-        lv_obj_set_style_text_color(hint_label_, lv_color_hex(0x6B7686), 0);
+        lv_obj_set_style_text_color(hint_label_, lv_color_hex(kColorMute), 0);
+        lv_obj_set_width(hint_label_, 360);
+        lv_label_set_text(hint_label_, "");
+        lv_obj_align(hint_label_, LV_ALIGN_CENTER, 0, 160);  // y=393
 
-        // 确认/取消按钮（胶囊）
-        confirm_btn_ = lv_btn_create(panel_);
-        lv_obj_set_size(confirm_btn_, 140, 56);
-        lv_obj_align(confirm_btn_, LV_ALIGN_CENTER, -85, 130);
-        lv_obj_set_style_radius(confirm_btn_, 28, 0);
-        lv_obj_set_style_bg_color(confirm_btn_, lv_color_hex(0x2E6BE6), 0);
-        lv_obj_add_flag(confirm_btn_, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_event_cb(confirm_btn_, [](lv_event_t* e) {
-            static_cast<VoiceInputApp*>(lv_event_get_user_data(e))->OnConfirmClicked();
-        }, LV_EVENT_CLICKED, this);
-        lv_obj_t* confirm_label = lv_label_create(confirm_btn_);
-        lv_label_set_text(confirm_label, "Confirm");
-        lv_obj_set_style_text_font(confirm_label, GetTextFont(), 0);
-        lv_obj_center(confirm_label);
-
+        // 识别中取消按钮（胶囊，仅 Asr 态显示）
         cancel_btn_ = lv_btn_create(panel_);
-        lv_obj_set_size(cancel_btn_, 140, 56);
-        lv_obj_align(cancel_btn_, LV_ALIGN_CENTER, 85, 130);
-        lv_obj_set_style_radius(cancel_btn_, 28, 0);
-        lv_obj_set_style_bg_color(cancel_btn_, lv_color_hex(0x444444), 0);
+        lv_obj_set_size(cancel_btn_, 120, 44);
+        lv_obj_align(cancel_btn_, LV_ALIGN_CENTER, 0, 166);  // y=399
+        lv_obj_set_style_radius(cancel_btn_, 22, 0);
+        lv_obj_set_style_bg_color(cancel_btn_, lv_color_hex(kColorBtnBg), 0);
+        lv_obj_set_style_bg_opa(cancel_btn_, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(cancel_btn_, 1, 0);
+        lv_obj_set_style_border_color(cancel_btn_, lv_color_hex(kColorBtnEdge), 0);
+        lv_obj_set_style_shadow_width(cancel_btn_, 0, 0);
         lv_obj_add_flag(cancel_btn_, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_event_cb(cancel_btn_, [](lv_event_t* e) {
-            static_cast<VoiceInputApp*>(lv_event_get_user_data(e))->OnCancelClicked();
+            if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+            auto* self = static_cast<VoiceInputApp*>(lv_event_get_user_data(e));
+            Application::GetInstance().Schedule([self]() {
+                if (!self->active_.load()) return;
+                if (self->state_.load() == State::Asr) {
+                    self->CancelCurrent(true);
+                }
+            });
         }, LV_EVENT_CLICKED, this);
-        lv_obj_t* cancel_label = lv_label_create(cancel_btn_);
-        lv_label_set_text(cancel_label, "Cancel");
-        lv_obj_set_style_text_font(cancel_label, GetTextFont(), 0);
-        lv_obj_center(cancel_label);
+        cancel_label_ = lv_label_create(cancel_btn_);
+        lv_label_set_text(cancel_label_, "Cancel");
+        lv_obj_set_style_text_font(cancel_label_, &lv_font_montserrat_20, 0);
+        lv_obj_set_style_text_color(cancel_label_, lv_color_hex(kColorBtnText), 0);
+        lv_obj_center(cancel_label_);
 
         lv_obj_move_to_index(panel_, lv_obj_get_child_cnt(screen) - 1);
+
+        // 电平环动画：50ms 一帧，仅 Rec/Asr 恢复运行
+        wave_timer_ = lv_timer_create(&VoiceInputApp::WaveTimerCb, 50, this);
+        lv_timer_pause(wave_timer_);
     }
 
     void DestroyUI() {
@@ -282,150 +489,427 @@ private:
             lv_timer_delete(wave_timer_);
             wave_timer_ = nullptr;
         }
+        StopStateTimer();
         if (panel_) {
             lv_obj_delete(panel_);
             panel_ = nullptr;
-            status_label_ = nullptr;
-            mic_group_ = nullptr;
-            mic_core_ = nullptr;
-            for (auto& d : mic_dots_) d = nullptr;
-            preview_card_ = preview_label_ = hint_label_ = confirm_btn_ = cancel_btn_ = nullptr;
+            conn_pill_ = conn_dot_ = conn_label_ = nullptr;
+            orb_holder_ = orb_ = orb_highlight_ = nullptr;
+            for (auto& a : ring_arcs_) a = nullptr;
+            mic_group_ = icon_group_ = check_line_ = cross_a_ = cross_b_ = nullptr;
+            orb_touch_ = status_label_ = hint_label_ = nullptr;
+            cancel_btn_ = cancel_label_ = nullptr;
+        }
+        touch_armed_.store(false);
+        cancel_armed_.store(false);
+    }
+
+    // ---- 状态与定时器 ----
+    void StopStateTimer() {
+        if (state_timer_) {
+            lv_timer_delete(state_timer_);
+            state_timer_ = nullptr;
         }
     }
 
+    void StartStateTimer(uint32_t ms) {
+        StopStateTimer();
+        state_timer_ = lv_timer_create(&VoiceInputApp::StateTimerCb, ms, this);
+        lv_timer_set_repeat_count(state_timer_, 1);  // 单次（回调后 LVGL 自动删除）
+    }
+
+    static void StateTimerCb(lv_timer_t* t) {
+        auto* self = static_cast<VoiceInputApp*>(lv_timer_get_user_data(t));
+        self->state_timer_ = nullptr;  // 单次定时器执行后由 LVGL 自动删除
+        if (!self->active_.load()) return;
+        State s = self->state_.load();
+        if (s == State::Asr) {
+            ESP_LOGW(TAG, "voice input result timeout (%ums), back to idle", (unsigned)kAsrTimeoutMs);
+            framework::BleVoice::get().sendStateJson("{\"event\":\"cancel_session\"}");
+        }
+        self->SetState(State::Idle);
+    }
+
     void SetState(State s) {
-        state_ = s;
+        state_.store(s);
+        if (!active_.load()) return;
+        DisplayLockGuard lock(Board::GetInstance().GetDisplay());
+        if (!panel_) return;
+        if (s == State::Asr) {
+            StartStateTimer(kAsrTimeoutMs);
+        } else if (s == State::Done) {
+            StartStateTimer(kDoneHoldMs);
+        } else if (s == State::Error) {
+            StartStateTimer(kErrorHoldMs);
+        } else {
+            StopStateTimer();
+        }
+        if (wave_timer_) {
+            if (s == State::Rec || s == State::Asr) {
+                lv_timer_resume(wave_timer_);
+            } else {
+                lv_timer_pause(wave_timer_);
+            }
+        }
+        UpdateUI();
+    }
+
+    // 仅刷新 UI（不改变状态机），例如连接状态变化 / 触摸取消区切换
+    void RefreshUI() {
         if (!active_.load()) return;
         DisplayLockGuard lock(Board::GetInstance().GetDisplay());
         if (!panel_) return;
         UpdateUI();
     }
 
-    void UpdateUI() {
-        const char* status = "";
-        const char* hint = "";
-        uint32_t color = 0x9AA5B5;
-        bool show_preview = false;
-        switch (state_) {
-            case State::Idle:
-                status = framework::BleVoice::get().isConnected() ? "Desktop connected" : "Waiting for PC...";
-                hint = "Hold Button 1 to talk";
-                // 已连接 = 绿色，未连接 = 灰色
-                color = framework::BleVoice::get().isConnected() ? 0x4AD78C : 0x6B7686;
-                break;
-            case State::Rec:
-                status = "Recording...";
-                hint = "Release to finish";
-                color = 0xFF6E96;
-                break;
-            case State::Asr:
-                status = "Recognizing...";
-                hint = "";
-                color = 0xFFDC78;
-                break;
-            case State::Preview:
-                status = "Result (not pasted)";
-                hint = "Confirm to paste, or Cancel";
-                color = 0x78DCFF;
-                show_preview = true;
-                break;
-            case State::Pasting:
-                status = "Pasted";
-                hint = "";
-                color = 0x78DCFF;
-                break;
+    // 取消当前会话：停止录音 / 通知桌面端 cancel_session / 回到 Idle
+    void CancelCurrent(bool notify_desktop) {
+        State s = state_.load();
+        if (s == State::Idle) return;
+        if (s == State::Rec) {
+            record_cancelled_.store(true);
+            record_stop_.store(true);
         }
-        lv_label_set_text(status_label_, status);
-        lv_label_set_text(hint_label_, hint);
-        lv_obj_set_style_bg_color(mic_core_, lv_color_hex(color), 0);
-        for (int i = 0; i < 12; i++) {
-            lv_obj_set_style_bg_color(mic_dots_[i], lv_color_hex(color), 0);
+        if (notify_desktop) {
+            framework::BleVoice::get().sendStateJson("{\"event\":\"cancel_session\"}");
         }
-        if (show_preview) {
-            lv_obj_add_flag(mic_group_, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_flag(hint_label_, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_clear_flag(preview_card_, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_clear_flag(confirm_btn_, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_clear_flag(cancel_btn_, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_set_style_border_color(preview_card_, lv_color_hex(color), 0);
-            lv_label_set_text(preview_label_, preview_text_.c_str());
+        cancel_armed_.store(false);
+        touch_armed_.store(false);
+        SetState(State::Idle);
+    }
+
+    // ---- UI 更新 ----
+    void UpdatePill(bool connected) {
+        if (!conn_pill_ || !conn_dot_ || !conn_label_) return;
+        lv_obj_set_style_bg_color(conn_dot_, lv_color_hex(connected ? kColorGreen : kColorMute), 0);
+        if (connected) {
+            const char* name = framework::BleVoice::get().deviceName();
+            if (name == nullptr || name[0] == '\0') name = "Desktop";
+            char buf[48];
+            snprintf(buf, sizeof(buf), "%s  ·  Connected", name);
+            lv_label_set_text(conn_label_, buf);
         } else {
-            if (mic_group_) lv_obj_clear_flag(mic_group_, LV_OBJ_FLAG_HIDDEN);
-            if (status_label_) lv_obj_clear_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
-            if (hint_label_) lv_obj_clear_flag(hint_label_, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_flag(preview_card_, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_flag(confirm_btn_, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_flag(cancel_btn_, LV_OBJ_FLAG_HIDDEN);
+            lv_label_set_text(conn_label_, "Waiting for PC...");
         }
     }
 
-    // 环形点波动画：录音/识别时点沿径向波动，空闲时轻微呼吸
+    void SetArcSegment(int i, float center_deg, float span_deg, uint32_t color, uint8_t opa) {
+        lv_obj_t* a = ring_arcs_[i];
+        if (!a) return;
+        float start = center_deg - span_deg * 0.5f;
+        float end = center_deg + span_deg * 0.5f;
+        if (start < 0) {
+            start += 360.0f;
+            end += 360.0f;
+        }
+        if (end > 360.0f) {
+            start -= 360.0f;
+            end -= 360.0f;
+        }
+        if (start < 0) start = 0;
+        if (end > 360) end = 360;
+        lv_arc_set_bg_angles(a, start, end);
+        lv_obj_set_style_arc_color(a, lv_color_hex(color), LV_PART_MAIN);
+        lv_obj_set_style_arc_opa(a, static_cast<lv_opa_t>(opa), LV_PART_MAIN);
+    }
+
+    void UpdateUI() {
+        if (!panel_) return;
+        const bool connected = framework::BleVoice::get().isConnected();
+        UpdatePill(connected);
+
+        const State s = state_.load();
+        const bool armed = cancel_armed_.load();
+
+        uint32_t accent = connected ? kColorIce : kColorOffline;
+        uint32_t orb_color = accent;
+        uint32_t ring_color = accent;
+        uint32_t status_color = kColorText;
+        uint32_t hint_color = kColorMute;
+        const char* status = "";
+        const char* hint = "";
+        bool show_mic = true;
+        bool show_check = false;
+        bool show_cross = false;
+        bool show_cancel = false;
+        bool animate_ring = false;
+
+        switch (s) {
+            case State::Idle:
+                if (connected) {
+                    status = "Hold the ball to talk";
+                    hint = "or hold Button 1";
+                } else {
+                    status = "Waiting for PC...";
+                    hint = "Open the desktop app";
+                    status_color = kColorDim;
+                }
+                orb_color = accent;
+                ring_color = accent;
+                break;
+            case State::Rec:
+                orb_color = armed ? kColorCoralDim : kColorCoral;
+                ring_color = kColorCoral;
+                status_color = armed ? kColorCancelTxt : kColorCoral;
+                if (armed) {
+                    status = "Release to cancel";
+                    hint = "Slide back to keep recording";
+                    hint_color = kColorDim;
+                } else {
+                    status = "Recording...";
+                    hint = "Slide up to cancel";
+                    hint_color = kColorDim;
+                    animate_ring = true;
+                }
+                break;
+            case State::Asr:
+                accent = kColorPurple;
+                orb_color = kColorPurple;
+                ring_color = kColorPurple;
+                status_color = kColorPurple;
+                status = "Recognizing...";
+                hint = "";
+                show_cancel = true;
+                animate_ring = true;
+                break;
+            case State::Done:
+                accent = kColorGreen;
+                orb_color = kColorGreen;
+                ring_color = kColorGreen;
+                status_color = kColorGreen;
+                status = "Copied";
+                hint = "Ready for next";
+                hint_color = kColorMute;
+                show_mic = false;
+                show_check = true;
+                break;
+            case State::Error:
+                accent = kColorRed;
+                orb_color = kColorRed;
+                ring_color = kColorRed;
+                status_color = kColorRed;
+                status = "Failed";
+                hint = "Please try again";
+                hint_color = kColorDim;
+                show_mic = false;
+                show_cross = true;
+                break;
+        }
+
+        // 球体颜色 / 渐变 / 柔光
+        lv_obj_set_style_bg_color(orb_, lv_color_hex(orb_color), 0);
+        lv_obj_set_style_bg_grad_color(orb_, lv_color_hex(MixColor(orb_color, 0xFFFFFF, 22)), 0);
+        lv_obj_set_style_shadow_color(orb_, lv_color_hex(accent), 0);
+        lv_obj_set_style_shadow_opa(orb_, (s == State::Rec && armed) ? 16 : 96, 0);
+
+        // 图标显隐
+        if (show_mic) lv_obj_clear_flag(mic_group_, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(mic_group_, LV_OBJ_FLAG_HIDDEN);
+        if (show_check || show_cross) {
+            lv_obj_clear_flag(icon_group_, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(icon_group_, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (show_check) lv_obj_clear_flag(check_line_, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(check_line_, LV_OBJ_FLAG_HIDDEN);
+        if (show_cross) {
+            lv_obj_clear_flag(cross_a_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_clear_flag(cross_b_, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(cross_a_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(cross_b_, LV_OBJ_FLAG_HIDDEN);
+        }
+
+        // 文案
+        lv_label_set_text(status_label_, status);
+        lv_obj_set_style_text_color(status_label_, lv_color_hex(status_color), 0);
+        lv_obj_align(status_label_, LV_ALIGN_CENTER, 0, show_cancel ? 107 : 110);
+        if (hint && hint[0] != '\0') {
+            lv_label_set_text(hint_label_, hint);
+            lv_obj_set_style_text_color(hint_label_, lv_color_hex(hint_color), 0);
+            lv_obj_clear_flag(hint_label_, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(hint_label_, LV_OBJ_FLAG_HIDDEN);
+        }
+
+        // Cancel 按钮
+        if (show_cancel) lv_obj_clear_flag(cancel_btn_, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(cancel_btn_, LV_OBJ_FLAG_HIDDEN);
+
+        // 电平环静态形态（动画态由 UpdateWave 每 50ms 更新）
+        if (s == State::Idle) {
+            for (int i = 0; i < 12; ++i) {
+                SetArcSegment(i, 15.0f + 30.0f * i, 5.0f, ring_color, 70);
+            }
+        } else if (s == State::Done) {
+            for (int i = 0; i < 12; ++i) {
+                SetArcSegment(i, 15.0f + 30.0f * i, 6.0f, ring_color, 200);
+            }
+        } else if (s == State::Error) {
+            for (int i = 0; i < 12; ++i) {
+                SetArcSegment(i, 15.0f + 30.0f * i, 5.0f, ring_color, 120);
+            }
+        } else if (s == State::Rec && armed) {
+            for (int i = 0; i < 12; ++i) {
+                SetArcSegment(i, 15.0f + 30.0f * i, 5.0f, ring_color, 55);
+            }
+        }
+        if (animate_ring) {
+            UpdateWave();
+        }
+    }
+
     static void WaveTimerCb(lv_timer_t* t) {
         auto* self = static_cast<VoiceInputApp*>(lv_timer_get_user_data(t));
         self->UpdateWave();
     }
 
+    // 电平环动画：录音随麦克风 RMS 起伏；识别时亮度沿环扫动
     void UpdateWave() {
-        if (!active_.load() || !mic_group_ || !panel_) return;
-        wave_phase_++;
-        // 录音状态下由真实麦克风包络驱动，其它状态保持低振幅呼吸
-        const float env = stopwatch::InputEnvelope().load(std::memory_order_relaxed);
-        for (int i = 0; i < 12; i++) {
-            double rad = i * (2.0 * 3.14159265 / 12.0);
-            double w;
-            switch (state_) {
-                case State::Rec: {
-                    const double level = env > 0.08f ? env : 0.0f;
-                    w = level * 26.0 + sin(wave_phase_ * 0.6 + i * 0.8) * 2.0;
-                    break;
-                }
-                case State::Asr:
-                    w = 7.0 * sin(wave_phase_ * 0.5 + i * 0.9);
-                    break;
-                case State::Pasting:
-                    w = 4.0 * sin(wave_phase_ * 0.4 + i * 0.9);
-                    break;
-                default:
-                    w = 3.0 * sin(wave_phase_ * 0.3 + i * 0.9);
-                    break;
+        if (!active_.load() || !panel_) return;
+        const State s = state_.load();
+        if (s == State::Rec) {
+            if (cancel_armed_.load()) return;
+            wave_phase_++;
+            const float env = stopwatch::InputEnvelope().load(std::memory_order_relaxed);
+            for (int i = 0; i < 12; ++i) {
+                float w = env * (0.55f + 0.45f * fabsf(sinf(wave_phase_ * 0.22f + i * 1.3f)));
+                if (w < 0.04f) w = 0.04f;
+                if (w > 1.0f) w = 1.0f;
+                float span = 5.0f + 10.0f * w;
+                uint8_t opa = static_cast<uint8_t>(70.0f + 150.0f * w);
+                SetArcSegment(i, 15.0f + 30.0f * i, span, kColorCoral, opa);
             }
-            int r = (int)(95 + w);
-            lv_obj_set_pos(mic_dots_[i], (int)(130 + r * cos(rad) - 7), (int)(130 + r * sin(rad) - 7));
+        } else if (s == State::Asr) {
+            wave_phase_++;
+            float sweep = fmodf(wave_phase_ * 14.0f, 360.0f);
+            for (int i = 0; i < 12; ++i) {
+                float ang = 15.0f + 30.0f * i;
+                float d = fmodf(ang - sweep + 540.0f, 360.0f) - 180.0f;
+                float k = 1.0f - fabsf(d) / 95.0f;
+                if (k < 0.0f) k = 0.0f;
+                float span = 5.0f + 10.0f * k;
+                uint8_t opa = static_cast<uint8_t>(45.0f + 190.0f * k);
+                SetArcSegment(i, ang, span, kColorPurple, opa);
+            }
+        }
+    }
+
+    // ---- 触摸手势 ----
+    static void OnOrbEventCb(lv_event_t* e) {
+        auto* self = static_cast<VoiceInputApp*>(lv_event_get_user_data(e));
+        if (self == nullptr || !self->active_.load()) return;
+        const lv_event_code_t code = lv_event_get_code(e);
+        if (code != LV_EVENT_PRESSED && code != LV_EVENT_PRESSING &&
+            code != LV_EVENT_RELEASED && code != LV_EVENT_PRESS_LOST) {
+            return;
+        }
+        lv_point_t p{0, 0};
+        lv_indev_t* indev = lv_indev_active();
+        if (indev) lv_indev_get_point(indev, &p);
+
+        if (code == LV_EVENT_PRESSED) {
+            if (self->state_.load() != State::Idle) return;
+            self->touch_start_ = p;
+            self->touch_armed_.store(true);
+            self->cancel_armed_.store(false);
+            // 开始录音涉及 BLE 通知/task 创建，统一转发到主任务，避免在 LVGL 任务上下文做耗时操作
+            Application::GetInstance().Schedule([self]() {
+                if (!self->active_.load() || !self->touch_armed_) return;
+                if (self->state_.load() != State::Idle) return;
+                self->StartRecording();
+            });
+        } else if (code == LV_EVENT_PRESSING) {
+            if (!self->touch_armed_.load()) return;
+            if (self->state_.load() != State::Rec) return;
+            const int dy = self->touch_start_.y - p.y;  // 上滑为正
+            const bool armed = self->cancel_armed_.load();
+            if (!armed && dy >= kSlideCancelPx) {
+                self->cancel_armed_.store(true);
+                self->RefreshUI();
+            } else if (armed && dy <= kSlideResumePx) {
+                self->cancel_armed_.store(false);
+                self->RefreshUI();
+            }
+        } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+            if (!self->touch_armed_.load()) return;
+            self->touch_armed_.store(false);
+            const bool armed = self->cancel_armed_.load();
+            self->cancel_armed_.store(false);
+            if (self->state_.load() != State::Rec) return;
+            // StopRecording 会等待录音任务（最多 1s），必须离开 LVGL 任务上下文执行
+            Application::GetInstance().Schedule([self, armed]() {
+                if (!self->active_.load()) return;
+                if (self->state_.load() != State::Rec) return;
+                if (armed) {
+                    self->CancelCurrent(true);
+                } else {
+                    self->StopRecording();
+                }
+            });
         }
     }
 
     // ---- 录音 ----
-    void StartRecording() {
-        if (record_task_ != nullptr) return;
+    bool StartRecording() {
+        if (state_.load() != State::Idle) return false;
+        if (record_task_ != nullptr) {
+            // 上一次取消后的收尾任务可能还没退出（正常 ≤ 几十 ms）
+            for (int i = 0; i < 40 && record_task_ != nullptr; ++i) {
+                vTaskDelay(pdMS_TO_TICKS(5));
+            }
+            if (record_task_ != nullptr) {
+                ESP_LOGW(TAG, "record task still busy, ignore start");
+                return false;
+            }
+        }
+        if (!framework::BleVoice::get().isConnected()) {
+            ESP_LOGW(TAG, "not connected to desktop, ignore start");
+            return false;
+        }
+
         record_stop_.store(false);
+        record_cancelled_.store(false);
         seq_ = 0;
         ++session_id_;
         record_start_us_ = esp_timer_get_time();
+
         // 兼容 VoiceCube 原版桌面端：button_down 触发 ASR 会话
         char json[96];
         snprintf(json, sizeof(json),
                  "{\"event\":\"button_down\",\"button\":\"primary\",\"session_id\":%lu}",
                  (unsigned long)session_id_);
-        framework::BleVoice::get().sendStateJson(json);
+        if (!framework::BleVoice::get().sendStateJson(json)) {
+            ESP_LOGW(TAG, "send button_down failed");
+            return false;
+        }
+        cancel_armed_.store(false);
         SetState(State::Rec);
         if (xTaskCreateWithCaps(RecordTaskEntry, "vc_record", 24576, this, 3, &record_task_,
                                 MALLOC_CAP_SPIRAM) != pdPASS) {
             record_task_ = nullptr;
             ESP_LOGE(TAG, "record task create failed");
+            framework::BleVoice::get().sendStateJson("{\"event\":\"cancel_session\"}");
             SetState(State::Idle);
+            return false;
         }
+        return true;
     }
 
     void StopRecording() {
         if (record_task_ == nullptr) return;
         record_stop_.store(true);
-        for (int i = 0; i < 50 && record_task_ != nullptr; ++i) {
-            vTaskDelay(pdMS_TO_TICKS(20));
+        for (int i = 0; i < 100 && record_task_ != nullptr; ++i) {
+            vTaskDelay(pdMS_TO_TICKS(10));
         }
         if (record_task_ != nullptr) {
-            vTaskDelete(record_task_);
-            record_task_ = nullptr;
+            // 不要 vTaskDelete 卡在 I2S/BLE 里的任务（会泄漏 codec/编码器句柄）。
+            // 极端情况：标记取消并回待机，任务自行退出时会释放资源。
+            ESP_LOGE(TAG, "record task did not exit in 1s");
+            record_cancelled_.store(true);
+            framework::BleVoice::get().sendStateJson("{\"event\":\"cancel_session\"}");
+            SetState(State::Idle);
+            return;
         }
         // 兼容 VoiceCube 原版桌面端：button_up 触发流结束
         uint32_t duration_ms = (uint32_t)((esp_timer_get_time() - record_start_us_) / 1000);
@@ -434,7 +918,7 @@ private:
                  "{\"event\":\"button_up\",\"button\":\"primary\",\"duration_ms\":%lu,\"session_id\":%lu}",
                  (unsigned long)duration_ms, (unsigned long)session_id_);
         framework::BleVoice::get().sendStateJson(json);
-        // 进入识别等待（桌面端 ASR 返回后进入 Preview）
+        // 进入识别等待（桌面端 ui_state ready/error 回来再给最终反馈）
         SetState(State::Asr);
     }
 
@@ -495,6 +979,11 @@ private:
         constexpr int kReadSamples = 160;
         std::vector<int16_t> read_buf(kReadSamples);
         std::vector<int16_t> chunk(kSrcChunkSamples);
+        // 重采样输出缓冲预分配（循环里不再每 100ms 堆分配）
+        uint32_t resample_max = 0;
+        esp_ae_rate_cvt_get_max_out_sample_num(rate_cvt_, kSrcChunkSamples, &resample_max);
+        if (resample_max == 0) resample_max = kDstChunkSamples;
+        std::vector<int16_t> resampled(resample_max);
         size_t chunk_fill = 0;
         while (!record_stop_.load()) {
             if (!codec->InputData(read_buf)) {
@@ -520,11 +1009,8 @@ private:
             }
             chunk_fill = 0;
 
-            // 重采样 → 16k（先查所需输出大小，避免缓冲不足静默失败）
-            uint32_t max_out = 0;
-            esp_ae_rate_cvt_get_max_out_sample_num(rate_cvt_, kSrcChunkSamples, &max_out);
-            std::vector<int16_t> resampled(max_out > 0 ? max_out : kDstChunkSamples);
-            uint32_t out_samples = max_out;
+            // 重采样 → 16k
+            uint32_t out_samples = resample_max;
             if (esp_ae_rate_cvt_process(rate_cvt_, chunk.data(), kSrcChunkSamples, resampled.data(),
                                         &out_samples) != ESP_OK) {
                 ESP_LOGW(TAG, "rate cvt failed");
@@ -540,6 +1026,10 @@ private:
                 frame_fill += take;
                 i += take;
                 if (frame_fill == kFrameSamples) {
+                    if (record_cancelled_.load()) {
+                        frame_fill = 0;
+                        continue;
+                    }
                     esp_audio_enc_in_frame_t enc_in = {};
                     enc_in.buffer = reinterpret_cast<uint8_t*>(frame_pcm);
                     enc_in.len = kFrameSamples * sizeof(int16_t);
@@ -547,20 +1037,24 @@ private:
                     enc_out.buffer = opus_out;
                     enc_out.len = sizeof(opus_out);
                     if (esp_opus_enc_process(opus_enc_, &enc_in, &enc_out) == ESP_OK && enc_out.encoded_bytes > 0) {
-                        uint8_t flags = (seq_ == 0) ? kFlagStart : 0;
-                        bool sent = framework::BleVoice::get().sendAudioFrame(opus_out, enc_out.encoded_bytes, session_id_, seq_, flags);
-                        if (++frame_count % 30 == 0) {
-                            ESP_LOGI(TAG, "sent frame seq=%u len=%u ok=%d", seq_, (unsigned)enc_out.encoded_bytes, (int)sent);
+                        if (!record_cancelled_.load()) {
+                            uint8_t flags = (seq_ == 0) ? kFlagStart : 0;
+                            bool sent = framework::BleVoice::get().sendAudioFrame(
+                                opus_out, enc_out.encoded_bytes, session_id_, seq_, flags);
+                            if (++frame_count % 30 == 0) {
+                                ESP_LOGI(TAG, "sent frame seq=%u len=%u ok=%d", seq_,
+                                         (unsigned)enc_out.encoded_bytes, (int)sent);
+                            }
+                            ++seq_;
                         }
-                        ++seq_;
                     }
                     frame_fill = 0;
                 }
             }
         }
 
-        // 结束帧
-        if (seq_ > 0) {
+        // 结束帧（取消的会话不发结束帧，避免与 cancel_session 竞态触发识别）
+        if (seq_ > 0 && !record_cancelled_.load()) {
             framework::BleVoice::get().sendAudioFrame(nullptr, 0, session_id_, seq_, kFlagEnd);
             ESP_LOGI(TAG, "recording done, session=%u frames=%u", session_id_, seq_);
         }
@@ -576,40 +1070,41 @@ private:
 
     // ---- BLE 下行（NimBLE 任务上下文）----
     void OnControl(const std::string& json) {
-        // 解析 event
-        if (json.find("\"asr\"") != std::string::npos) {
-            auto pos = json.find("\"text\"");
-            if (pos != std::string::npos) {
-                auto start = json.find('"', pos + 7);
-                auto end = json.find('"', start + 1);
-                if (start != std::string::npos && end != std::string::npos) {
-                    std::string text = json.substr(start + 1, end - start - 1);
-                    Application::GetInstance().Schedule([this, text]() {
-                        preview_text_ = text;
-                        SetState(State::Preview);
-                    });
-                }
+        cJSON* root = cJSON_Parse(json.c_str());
+        if (root == nullptr) return;
+        const cJSON* ev = cJSON_GetObjectItem(root, "event");
+        if (cJSON_IsString(ev) && ev->valuestring != nullptr) {
+            std::string event = ev->valuestring;
+            std::string st;
+            const cJSON* state_item = cJSON_GetObjectItem(root, "state");
+            if (cJSON_IsString(state_item) && state_item->valuestring != nullptr) {
+                st = state_item->valuestring;
             }
-        } else if (json.find("\"paste_result\"") != std::string::npos) {
-            bool ok = json.find("\"ok\":true") != std::string::npos;
-            Application::GetInstance().Schedule([this, ok]() {
-                if (ok) {
-                    preview_text_.clear();
-                    SetState(State::Pasting);
-                }
-            });
+            if (event == "ui_state") {
+                Application::GetInstance().Schedule([this, st]() { OnUiState(st); });
+            } else if (event == "cancel_session") {
+                // 桌面端发起取消（桌面悬浮球「清除」）：本地回到待机，不再回发 cancel
+                Application::GetInstance().Schedule([this]() {
+                    if (active_.load() && state_.load() != State::Idle) {
+                        CancelCurrent(false);
+                    }
+                });
+            }
         }
+        cJSON_Delete(root);
     }
 
-    void OnConfirmClicked() {
-        // 确认粘贴（LVGL 任务上下文，发送不涉及 LVGL）
-        framework::BleVoice::get().sendStateJson("{\"event\":\"paste_request\"}");
-        SetState(State::Pasting);
-    }
-
-    void OnCancelClicked() {
-        preview_text_.clear();
-        SetState(State::Idle);
+    // 桌面端结果状态（主任务上下文）：只接受识别中的会话
+    void OnUiState(const std::string& st) {
+        if (!active_.load()) return;
+        if (state_.load() != State::Asr) return;
+        if (st == "ready") {
+            SetState(State::Done);
+        } else if (st == "error") {
+            SetState(State::Error);
+        } else if (st == "pending_confirmation") {
+            // 成稿/复制进行中：保持 Recognizing...（已有看门狗与桌面端超时兜底）
+        }
     }
 };
 
