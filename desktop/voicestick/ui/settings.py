@@ -7,7 +7,7 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QPainter, QColor, QPen
-from ..config import AppConfig
+from ..config import AppConfig, TRANSLATION_STYLES, normalize_translation_style
 from ..themes import BALL_THEMES, DEFAULT_THEME, normalize_theme_key, theme_rgba
 
 
@@ -307,6 +307,20 @@ class SettingsDialog(QDialog):
         self._trans_target = QLineEdit(self._config.translation_target)
         self._trans_target.setPlaceholderText("English, Japanese, 日本語...")
         trans_layout.addLayout(self._row(self._trans_target, "目标语言："))
+        self._trans_style = QComboBox()
+        for key, meta in TRANSLATION_STYLES.items():
+            self._trans_style.addItem(meta["name"], key)
+        cur_style = normalize_translation_style(self._config.translation_style)
+        style_idx = self._trans_style.findData(cur_style)
+        self._trans_style.setCurrentIndex(style_idx if style_idx >= 0 else 0)
+        self._trans_style.setToolTip(
+            "在固定的翻译规则之上追加语气指令：跟随原文 / 口语自然 / 书面正式 / 商务简洁")
+        trans_layout.addLayout(self._row(self._trans_style, "语气风格："))
+        self._trans_extra = QLineEdit(self._config.translation_extra)
+        self._trans_extra.setPlaceholderText("可选，例如：人名保留拼音；不要用缩写；术语用 XXX")
+        self._trans_extra.setToolTip(
+            "附加到翻译提示词末尾的额外要求（不会替换“只输出译文、不增删内容”等基础规则）")
+        trans_layout.addLayout(self._row(self._trans_extra, "补充要求："))
         outer.addWidget(trans_box)
 
         outer.addStretch(1)
@@ -364,6 +378,9 @@ class SettingsDialog(QDialog):
             pass  # 输入非法时保留原值
         self._config.enable_translation = self._trans_check.isChecked()
         self._config.translation_target = self._trans_target.text().strip()
+        self._config.translation_style = normalize_translation_style(
+            self._trans_style.currentData())
+        self._config.translation_extra = self._trans_extra.text().strip()
         self._config.floatball_theme = normalize_theme_key(self._theme_combo.currentData())
         self._config.save()
         self._changed = True

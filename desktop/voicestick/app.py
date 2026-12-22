@@ -94,6 +94,8 @@ class VoiceStickApp:
             base_url=self._config.llm_base_url,
             model=self._config.llm_model,
             target_language=self._config.translation_target,
+            style=self._config.translation_style,
+            extra_requirements=self._config.translation_extra,
         )
         # 自动成稿（识别完成后自动生成成稿，失败静默回退原文）
         self._coordinator.set_auto_polish(
@@ -311,6 +313,8 @@ class VoiceStickApp:
                 base_url=self._config.llm_base_url,
                 model=self._config.llm_model,
                 target_language=self._config.translation_target,
+                style=self._config.translation_style,
+                extra_requirements=self._config.translation_extra,
             )
             # 成稿设置热生效（无需重启，下一次识别即生效）
             self._coordinator.set_auto_polish(

@@ -91,10 +91,14 @@ class Coordinator:
             self._keepalive_task = None
 
     def configure_translation(self, enabled: bool, api_key: str, base_url: str,
-                               model: str, target_language: str):
-        """配置 LLM 翻译"""
+                               model: str, target_language: str,
+                               style: str = "follow", extra_requirements: str = ""):
+        """配置 LLM 翻译（含语气风格与可选补充要求）"""
         self._translation_enabled = enabled
-        self._translator.update_config(api_key, base_url, model, target_language)
+        self._translator.update_config(
+            api_key, base_url, model, target_language,
+            style=style, extra_requirements=extra_requirements,
+        )
 
     def set_auto_polish(self, enabled: bool, prompt: str, timeout: float):
         """配置成稿（app.py 在设置变更时也会调用，实现热生效）"""

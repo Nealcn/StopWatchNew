@@ -27,6 +27,44 @@ DEFAULT_AUTO_POLISH_PROMPT = (
 )
 
 
+# 翻译语气预设 — 只是追加在固定翻译基础提示词之后的风格指令，
+# 不替换基础提示词（保留“只输出译文、不解释、不增删内容”等硬约束）。
+TRANSLATION_STYLES = {
+    "follow": {
+        "name": "跟随原文",
+        "instruction": "",
+    },
+    "casual": {
+        "name": "口语自然",
+        "instruction": (
+            "Use natural, conversational language as in everyday speech or chat: "
+            "prefer common contractions and everyday wording, keep sentences short and smooth. "
+            "Do not sound stiff or bureaucratic."
+        ),
+    },
+    "formal": {
+        "name": "书面正式",
+        "instruction": (
+            "Use polished, formal written language suitable for documents and official replies: "
+            "complete sentences, precise and standard wording, no slang or casual contractions."
+        ),
+    },
+    "business": {
+        "name": "商务简洁",
+        "instruction": (
+            "Use a concise, polite business tone suitable for meetings and professional communication: "
+            "direct and clear, never verbose, no slang."
+        ),
+    },
+}
+DEFAULT_TRANSLATION_STYLE = "follow"
+
+
+def normalize_translation_style(key) -> str:
+    """未知/空语气值统一回退到默认（跟随原文）"""
+    return key if key in TRANSLATION_STYLES else DEFAULT_TRANSLATION_STYLE
+
+
 @dataclass
 class AppConfig:
     paired_device_ids: list[str] = field(default_factory=list)
@@ -48,6 +86,8 @@ class AppConfig:
     # LLM 翻译
     enable_translation: bool = False
     translation_target: str = "English"
+    translation_style: str = DEFAULT_TRANSLATION_STYLE   # follow / casual / formal / business
+    translation_extra: str = ""                           # 可选补充要求（追加到提示词）
     llm_api_key: str = ""
     llm_base_url: str = "https://api.deepseek.com/v1"
     # 自动成稿建议 deepseek-chat：deepseek-flash 会走思考模式，更慢且有返回空内容的风险

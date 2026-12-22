@@ -7,6 +7,12 @@ from dataclasses import dataclass
 
 import aiohttp
 
+from .config import (
+    DEFAULT_TRANSLATION_STYLE,
+    TRANSLATION_STYLES,
+    normalize_translation_style,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -27,18 +33,26 @@ class LLMTranslationClient:
     """使用 LLM 实时翻译 ASR 识别文本"""
 
     def __init__(self, api_key: str = "", base_url: str = "",
-                 model: str = "gpt-4o-mini", target_language: str = "English"):
+                 model: str = "gpt-4o-mini", target_language: str = "English",
+                 style: str = DEFAULT_TRANSLATION_STYLE,
+                 extra_requirements: str = ""):
         self._api_key = api_key
         self._base_url = base_url.rstrip("/")
         self._model = model
         self._target_language = target_language
+        self._style = normalize_translation_style(style)
+        self._extra_requirements = extra_requirements or ""
         self._session: Optional[aiohttp.ClientSession] = None
 
-    def update_config(self, api_key: str, base_url: str, model: str, target_language: str):
+    def update_config(self, api_key: str, base_url: str, model: str, target_language: str,
+                      style: str = DEFAULT_TRANSLATION_STYLE,
+                      extra_requirements: str = ""):
         self._api_key = api_key
         self._base_url = base_url.rstrip("/")
         self._model = model
         self._target_language = target_language
+        self._style = normalize_translation_style(style)
+        self._extra_requirements = extra_requirements or ""
 
     @property
     def is_configured(self) -> bool:
@@ -182,6 +196,21 @@ class LLMTranslationClient:
             "The text may come from live speech recognition and may contain minor recognition errors; "
             "infer the intended meaning when it is clear."
         )
+        # 语气风格：只在基础提示词后追加寄存器/措辞指令，不覆盖“只输出译文”等硬约束
+        style_key = normalize_translation_style(self._style)
+        instruction = TRANSLATION_STYLES[style_key]["instruction"]
+        if instruction:
+            prompt += (
+                "\n\nTarget style: " + instruction +
+                " Apply this style only to wording and tone; preserve the full meaning "
+                "and do not add, omit, or explain anything."
+            )
+        extra = (self._extra_requirements or "").strip()
+        if extra:
+            prompt += (
+                "\n\nAdditional user requirements (still obey the translation-only rules above):\n"
+                + extra
+            )
         if hotwords:
             terms = [w.strip() for w in hotwords if w.strip()]
             if terms:
