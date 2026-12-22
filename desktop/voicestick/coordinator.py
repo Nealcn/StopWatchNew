@@ -12,6 +12,9 @@ from .config import DEFAULT_AUTO_POLISH_PROMPT
 
 logger = logging.getLogger(__name__)
 
+# 松手后等待 ASR 最终结果的最长时间（秒）；超时仍未收到 final 就回到就绪，避免卡在思考色
+ASR_FINAL_TIMEOUT = 8.0
+
 
 class Coordinator:
     """BLE + ASR + 输入注入协调器"""
@@ -41,6 +44,9 @@ class Coordinator:
         self._auto_polish_prompt = DEFAULT_AUTO_POLISH_PROMPT
         self._auto_polish_timeout = 8.0
         self._last_segments = []
+        # 等待 ASR final 的看门狗（防丢失 final 导致状态卡在“识别中…”思考色）
+        self._awaiting_final = False
+        self._final_watchdog = None
 
         # 配置
         self.paste_on_final = True
@@ -124,6 +130,7 @@ class Coordinator:
         self._recording = False
         # 清理旧会话残留，防止下次录音的 _stream_finish 引用过期队列
         self._stream_finished = False
+        self._clear_final_watchdog()
         self._audio_queue = None
         self._set_status("已断开")
         if self.on_device_disconnected:
@@ -142,6 +149,7 @@ class Coordinator:
     def _handle_button_down(self, event: StateEvent):
         """按下：开始录音 + 启动 ASR 流式会话"""
         if event.button == "primary" and not self._recording:
+            self._clear_final_watchdog()
             self._recording = True
             self._rec_start = asyncio.get_event_loop().time()
             self._session_id = event.session_id
@@ -182,6 +190,7 @@ class Coordinator:
         logger.debug("收到 cancel_session，取消本轮会话")
         self._recording = False
         self._stream_finished = True
+        self._clear_final_watchdog()
         self._audio_queue = None
         # 终止 ASR 连接（不等待结果）
         asyncio.create_task(self._asr.stop())
@@ -223,6 +232,12 @@ class Coordinator:
         if self._stream_finished:
             return
         self._stream_finished = True
+        # 录音结束、等待识别结果：切到“思考中”状态（紫色慢呼吸）
+        self._set_status("识别中…")
+        # 启动看门狗：若 final 丢失/为空/异常，超时后自动回到就绪，避免卡在紫色
+        self._clear_final_watchdog()
+        self._awaiting_final = True
+        self._final_watchdog = asyncio.create_task(self._watch_final_timeout())
         # 等 ASR 会话就绪（防短按时 _stream_start 尚未完成）
         if hasattr(self, '_session_ready'):
             try:
@@ -230,6 +245,8 @@ class Coordinator:
             except asyncio.TimeoutError:
                 logger.warning("ASR 会话未就绪（超时3s），跳过流结束")
                 self._recording = False
+                self._clear_final_watchdog()
+                self._set_status("错误: ASR 会话超时")
                 return
         # 发哨兵等队列消费者结束（仅当队列未被新录音替换时）
         q = self._audio_queue
@@ -240,6 +257,24 @@ class Coordinator:
         if self._asr._ws and not self._asr._ws.closed:
             await self._asr.send_audio(b"", is_last=True)
             await self._asr.stop_session()
+
+    def _clear_final_watchdog(self):
+        self._awaiting_final = False
+        wd = self._final_watchdog
+        self._final_watchdog = None
+        if wd is not None and not wd.done():
+            wd.cancel()
+
+    async def _watch_final_timeout(self):
+        """ASR final 看门狗：超时仍未收到识别结果时把状态复位到就绪"""
+        try:
+            await asyncio.sleep(ASR_FINAL_TIMEOUT)
+        except asyncio.CancelledError:
+            return
+        if self._awaiting_final:
+            self._awaiting_final = False
+            logger.warning("等待识别结果超时（%.1fs），状态复位到就绪", ASR_FINAL_TIMEOUT)
+            self._set_status("就绪")
 
     # _process_audio 已移除 — 改用流式发送 (_stream_start / _stream_finish)
 
@@ -276,6 +311,9 @@ class Coordinator:
         if not self._translator.is_configured:
             logger.debug("自动成稿跳过：LLM 未配置")
             return text, False
+
+        # 正在等 LLM 成稿：保持“思考中”状态（与识别阶段同色，不闪烁）
+        self._set_status("成稿中…")
 
         # 内层 HTTP 超时始终略小于外层总超时，让「HTTP 超时」先触发，
         # 否则用户把超时设成 >6s 时，内层硬编码的 6s 会静默封顶配置值
@@ -322,49 +360,63 @@ class Coordinator:
 
     async def _on_asr_final(self, text: str):
         """最终 ASR 结果（协程）"""
-        # 跳过无实际文本的结果（录音过短或噪音）
-        if text.startswith("{") and '"text"' not in text:
-            logger.debug("ASR 返回空文本(录音过短), 跳过")
-            return
+        self._clear_final_watchdog()
+        try:
+            # 跳过无实际文本的结果（录音过短或噪音）—— 同样要复位状态，避免卡在思考色
+            if text.startswith("{") and '"text"' not in text:
+                logger.debug("ASR 返回空文本(录音过短), 跳过")
+                self._set_status("就绪")
+                return
 
-        logger.debug("ASR 最终结果: %s", text)
+            logger.debug("ASR 最终结果: %s", text)
 
-        if not text.strip():
-            self._set_status("就绪")
-            return
+            if not text.strip():
+                self._set_status("就绪")
+                return
 
-        # 取走本轮分句并立即清空 —— 否则下一轮录音若服务端没返回分句，
-        # 上一轮的分句会残留在 _last_segments 里污染本轮成稿
-        segments = self._last_segments
-        self._last_segments = []
+            # 取走本轮分句并立即清空 —— 否则下一轮录音若服务端没返回分句，
+            # 上一轮的分句会残留在 _last_segments 里污染本轮成稿
+            segments = self._last_segments
+            self._last_segments = []
 
-        # 通知固件：有结果了（pending confirmation）
-        # 放在成稿之前 —— 成稿最长可能等 8 秒，先让设备端反馈状态
-        await self._ble.send_ui_state("pending_confirmation")
+            # 通知固件：有结果了（pending confirmation）
+            # 放在成稿之前 —— 成稿最长可能等 8 秒，先让设备端反馈状态
+            try:
+                await self._ble.send_ui_state("pending_confirmation")
+            except Exception:
+                logger.warning("通知设备 pending_confirmation 失败", exc_info=True)
 
-        # 自动成稿：成功用成稿，失败静默回退原文
-        content, polished = await self._auto_polish_text(text, segments)
+            # 自动成稿：成功用成稿，失败静默回退原文
+            content, polished = await self._auto_polish_text(text, segments)
 
-        # UI 预览（成稿或原文）
-        if self.on_final_text:
-            self.on_final_text(content)
+            # UI 预览（成稿或原文）
+            if self.on_final_text:
+                self.on_final_text(content)
 
-        # 自动复制到剪贴板（用户手动 Ctrl+V 粘贴）
-        if self.paste_on_final:
-            if self.clipboard_callback:
-                self.clipboard_callback(content)
-                self._set_status("已复制（已润色）" if polished else "已复制")
+            # 自动复制到剪贴板（用户手动 Ctrl+V 粘贴）
+            if self.paste_on_final:
+                if self.clipboard_callback:
+                    self.clipboard_callback(content)
+                    self._set_status("已复制（已润色）" if polished else "已复制")
+                else:
+                    self._set_status("复制失败")
             else:
-                self._set_status("复制失败")
-        else:
-            self._set_status("就绪")
+                self._set_status("就绪")
+        except Exception as e:
+            logger.exception("处理最终识别结果异常: %s", e)
+            self._set_status(f"错误: {e}")
+            return
 
-        # 通知固件：返回就绪（蓝色）
-        await self._ble.send_ui_state("ready")
+        # 通知固件：返回就绪（蓝色）；失败不影响 UI 状态
+        try:
+            await self._ble.send_ui_state("ready")
+        except Exception:
+            logger.warning("通知设备 ready 失败", exc_info=True)
 
     def _on_asr_error(self, message: str):
         logger.error("ASR 错误: %s", message)
         self._recording = False  # 防止录音状态卡死导致保活暂停
+        self._clear_final_watchdog()
         self._set_status(f"错误: {message}")
         # 通知固件出错，设备从「识别中」回到蓝色（否则要等 15s 超时）
         try:

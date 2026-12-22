@@ -6,7 +6,30 @@ from PyQt5.QtWidgets import (
     QScrollArea, QFrame, QSizePolicy,
 )
 from PyQt5.QtCore import Qt
+from PyQt5.QtGui import QPainter, QColor, QPen
 from ..config import AppConfig
+from ..themes import BALL_THEMES, DEFAULT_THEME, normalize_theme_key, theme_rgba
+
+
+class _ThemeSwatch(QWidget):
+    """设置页色系预览小圆点"""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._color = QColor(*theme_rgba(DEFAULT_THEME))
+        self.setFixedSize(30, 30)
+
+    def set_rgba(self, rgba):
+        self._color = QColor(*rgba)
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        c = QColor(self._color)
+        c.setAlpha(255)
+        p.setBrush(c)
+        p.setPen(QPen(c.darker(118), 1))
+        p.drawEllipse(5, 5, 20, 20)
 
 
 class _PasswordLine(QWidget):
@@ -185,6 +208,30 @@ class SettingsDialog(QDialog):
         outer.setSpacing(12)
         outer.setContentsMargins(16, 6, 16, 16)
 
+        # ========== 0. 外观 ==========
+        appear_box = QGroupBox("外观")
+        appear_layout = QVBoxLayout(appear_box)
+        appear_layout.setSpacing(10)
+        appear_layout.setContentsMargins(10, 12, 10, 10)
+        self._theme_combo = QComboBox()
+        for key, meta in BALL_THEMES.items():
+            self._theme_combo.addItem(meta["name"], key)
+        cur_theme = normalize_theme_key(self._config.floatball_theme)
+        idx = self._theme_combo.findData(cur_theme)
+        self._theme_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self._theme_combo.setToolTip("调整悬浮球、贴边窄条与按钮的色系")
+        self._theme_swatch = _ThemeSwatch()
+        self._theme_swatch.set_rgba(theme_rgba(cur_theme))
+        self._theme_combo.currentIndexChanged.connect(self._on_theme_changed)
+        theme_wrap = QWidget()
+        theme_row = QHBoxLayout(theme_wrap)
+        theme_row.setContentsMargins(0, 0, 0, 0)
+        theme_row.setSpacing(8)
+        theme_row.addWidget(self._theme_combo, 1)
+        theme_row.addWidget(self._theme_swatch)
+        appear_layout.addLayout(self._row(theme_wrap, "悬浮球色系："))
+        outer.addWidget(appear_box)
+
         # ========== 1. 语音识别 ==========
         asr_box = QGroupBox("语音识别")
         asr_layout = QVBoxLayout(asr_box)
@@ -287,6 +334,10 @@ class SettingsDialog(QDialog):
         btn_row.addWidget(save_btn)
         root.addWidget(bar)
 
+    def _on_theme_changed(self, idx):
+        key = self._theme_combo.itemData(idx)
+        self._theme_swatch.set_rgba(theme_rgba(key))
+
     # ---- 保存 ----
 
     def _save(self):
@@ -313,6 +364,7 @@ class SettingsDialog(QDialog):
             pass  # 输入非法时保留原值
         self._config.enable_translation = self._trans_check.isChecked()
         self._config.translation_target = self._trans_target.text().strip()
+        self._config.floatball_theme = normalize_theme_key(self._theme_combo.currentData())
         self._config.save()
         self._changed = True
         self.accept()

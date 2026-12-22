@@ -56,7 +56,8 @@ class AppConfig:
     enable_auto_polish: bool = True       # 默认开 —— 识别完成后自动成稿
     auto_polish_prompt: str = DEFAULT_AUTO_POLISH_PROMPT
     auto_polish_timeout: float = 8.0      # 成稿总时长上限（秒），超时回退原文
-    # 悬浮球位置
+    # 悬浮球外观与位置
+    floatball_theme: str = "ice_blue"   # 色系：ice_blue / mint / sakura / amber
     floatball_x: int = -1
     floatball_y: int = -1
     # 贴边停靠状态（旧配置没有这些字段时默认未停靠）

@@ -212,8 +212,10 @@ class AsrClient:
             segments = proto.parse_utterances(ev.payload_text)
             if segments and self.on_segment:
                 self.on_segment(segments)
-            if text and self.on_final:
-                self.on_final(text)
+            # 即使是空文本也触发 on_final：让上层把“识别中…”状态复位到就绪，
+            # 不能因为结果为空就一直卡在思考色（coordinator 会忽略空内容）
+            if self.on_final:
+                self.on_final(text or "")
         elif ev.event_id == proto.EVENT_SESSION_STARTED:
             logger.info("ASR 会话已开始")
             self._session_start_ok = True
@@ -251,8 +253,8 @@ class AsrClient:
                 segments = proto.parse_utterances(resp.raw)
                 if segments and self.on_segment:
                     self.on_segment(segments)
-            if resp.text and self.on_final:
-                self.on_final(resp.text)
+            if self.on_final:
+                self.on_final(resp.text or "")
         else:
             logger.debug("ASR 中间结果: %s", resp.text[:200])
             if resp.text and self.on_partial:

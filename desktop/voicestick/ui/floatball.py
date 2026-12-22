@@ -13,6 +13,8 @@ from PyQt5.QtGui import QPainter, QColor, QPen, QRadialGradient, QFont, QTextCur
 import ctypes.wintypes
 import ctypes
 
+from ..themes import DEFAULT_THEME, normalize_theme_key, panel_colors, theme_rgba
+
 logger = logging.getLogger(__name__)
 
 # ============ WinAPI 置顶 ============
@@ -84,6 +86,9 @@ EYE_W = 3.2               # 单只眼睛宽（逻辑像素）
 EYE_H = 4.2               # 睁眼时眼睛高
 EYE_GAP = 2.2             # 左右竖条两眼间距（受 12px 宽度限制）
 EYE_GAP_HORIZONTAL = 4.0  # 上下横条两眼间距（长度空间充足，稍宽一点更顺眼）
+BALL_EYE_W = 6.8          # 自由圆球眼睛宽
+BALL_EYE_H = 8.4          # 自由圆球眼睛高
+BALL_EYE_GAP = 5.0        # 自由圆球两眼间距
 BLINK_MS = 180.0          # 一次眨眼时长
 BLINK_MIN_MS = 3200       # 两次眨眼最小间隔
 BLINK_MAX_MS = 5600       # 两次眨眼最大间隔
@@ -164,6 +169,17 @@ C_RECT_FILL = QColor(190, 225, 245, 30)
 C_RECT_BORDER = QColor(150, 200, 230, 64)
 C_TOAST_BG = QColor(40, 40, 40, 165)
 
+# 语义状态色（圆球/窄条主体色）：录音珊瑚橙、思考紫、错误红、成功绿、离线灰
+STATUS_COLOR_RECORDING = QColor(255, 120, 70, 160)
+STATUS_COLOR_THINKING = QColor(155, 123, 255, 160)
+STATUS_COLOR_ERROR = QColor(255, 77, 79, 160)
+STATUS_COLOR_SUCCESS = QColor(50, 200, 120, 160)
+STATUS_COLOR_OFFLINE = QColor(160, 160, 160, 160)
+PULSE_COLOR_RECORDING = QColor(255, 120, 70)
+PULSE_COLOR_THINKING = QColor(155, 123, 255)
+PULSE_MS_RECORDING = 500
+PULSE_MS_THINKING = 900
+
 # ---- cross-thread bridge ----
 class _Bridge(QObject):
     text_signal = pyqtSignal(str, bool, int)
@@ -197,6 +213,11 @@ class FloatingBallWindow(QWidget):
         self._bridge.clear_signal.connect(self._on_clear)
         self._bridge.status_signal.connect(self._on_status)
         self._bridge.llm_done_signal.connect(self._on_llm_done)
+
+        # ---- 色系主题 ----
+        self._theme_key = DEFAULT_THEME
+        self._theme_color = QColor(*theme_rgba(DEFAULT_THEME))
+        self._last_status = ""
 
         # ---- children ----
         self._main = _Ball(self, "")
@@ -250,6 +271,8 @@ class FloatingBallWindow(QWidget):
         self._pulse = QTimer(self)
         self._pulse.timeout.connect(self._pulse_tick)
         self._pulse_on = False
+        self._pulse_kind = None
+        self._pulse_color = QColor(PULSE_COLOR_RECORDING)
 
         # 卡死兜底：非空闲状态超过 15 秒自动回蓝
         self._recover = QTimer(self)
@@ -330,6 +353,8 @@ class FloatingBallWindow(QWidget):
         self._blink_active = False
         self._blink_start = 0.0
 
+        self._apply_theme_panel()
+
         self._saved_x = self._saved_y = -1
         self._pos_small()
         self._init_pos()
@@ -380,10 +405,33 @@ class FloatingBallWindow(QWidget):
             self._pos_small()
 
     def set_connected(self, connected: bool):
-        """Set BLE connection state (main ball green dot / strip eyes open or closed)"""
+        """Set BLE connection state: 未连接=灰色/闭眼；连接=主题色/睁眼（可眨眼）"""
         self._ble_connected = connected
+        if connected and "断开" in (self._last_status or ""):
+            self._last_status = ""
         self._main.set_connected(connected)
+        self._apply_status_visual()
         self._sync_blink()
+
+    def set_theme(self, key):
+        """切换悬浮球色系（圆球/窄条/按钮/文字面板即时生效；语义状态色不变）"""
+        key = normalize_theme_key(key)
+        self._theme_key = key
+        self._theme_color = QColor(*theme_rgba(key))
+        for b in self._side_btns:
+            b.set_theme(self._theme_color)
+        self._apply_theme_panel()
+        self._apply_status_visual()
+
+    def _apply_theme_panel(self):
+        """生成文字框背景使用当前色系的浅色，替代原来的灰白半透明"""
+        (lr, lg, lb), (br, bg, bb) = panel_colors(self._theme_key)
+        self._edit.setStyleSheet(
+            f"QTextEdit{{background:rgba({lr},{lg},{lb},235);"
+            "color:#1a1a1a;font-size:14px;border:1px solid transparent;"
+            "border-radius:8px;padding:8px 10px;}"
+            f"QTextEdit:focus{{border-color:rgba({br},{bg},{bb},150);"
+            f"background:rgba({lr},{lg},{lb},220);}}")
 
     def set_llm_callbacks(self, polish_cb=None, translate_cb=None):
         """Set async callbacks for polish and translate"""
@@ -480,37 +528,89 @@ class FloatingBallWindow(QWidget):
         self._show(self._text)
 
     def _recover_reset(self):
-        """15s 卡死兜底：回蓝并清掉录音脉冲留下的红边"""
-        self._pulse.stop()
-        self._main.set_border(None)
-        self._main.set_color(QColor(160, 220, 245, 200))
+        """15s 卡死兜底：清掉脉冲，按当前连接/主题回到默认外观"""
+        self._last_status = ""
+        self._apply_status_visual()
 
     @pyqtSlot(str)
     def _on_status(self, s):
-        self._main.set_color(self._status_color(s))
-        if "录音" in s:
-            if not self._pulse.isActive():
-                self._pulse.start(500)
-        else:
-            self._pulse.stop()
-            self._main.set_border(None)  # 清除脉冲留下的红边
+        self._last_status = s
+        self._apply_status_visual()
         # 非空闲状态启动 15s 兜底，空闲状态取消
         # 「（已润色）」只是成稿标记，不代表正在处理 —— 判定前先摘掉
         probe = s.replace("（已润色）", "")
         busy = ("录音" in probe or "识别" in probe or "粘贴" in probe or
-                "翻译" in probe or "润色" in probe)
+                "翻译" in probe or "润色" in probe or "成稿" in probe or
+                "整理" in probe)
         if busy:
             self._recover.start(15000)
         else:
             self._recover.stop()
 
-    @staticmethod
-    def _status_color(s):
-        if "录音" in s: return QColor(255,100,100,160)
-        if "已粘贴" in s: return QColor(50,200,120,160)
-        if "识别" in s: return QColor(255,190,50,160)
-        if "断开" in s: return QColor(160,160,160,160)
-        return QColor(160, 220, 245, 200)
+    def _status_kind(self, s):
+        """把状态文字归类为语义视觉状态：recording/thinking/error/success/offline/ready"""
+        s = s or ""
+        if "录音" in s:
+            return "recording"
+        # 成功要先于“润色”判断：已复制（已润色）属于成功提示
+        if "已复制" in s or "已粘贴" in s:
+            return "success"
+        if "错误" in s or "失败" in s:
+            return "error"
+        if any(k in s for k in ("识别", "成稿", "整理", "翻译", "润色")):
+            return "thinking"
+        if "断开" in s or not self._ble_connected:
+            return "offline"
+        return "ready"
+
+    def _status_color(self, s):
+        kind = self._status_kind(s)
+        colors = {
+            "recording": STATUS_COLOR_RECORDING,
+            "thinking": STATUS_COLOR_THINKING,
+            "error": STATUS_COLOR_ERROR,
+            "success": STATUS_COLOR_SUCCESS,
+            "offline": STATUS_COLOR_OFFLINE,
+        }
+        c = colors.get(kind)
+        return QColor(c) if c is not None else QColor(self._theme_color)
+
+    def _apply_status_visual(self):
+        """按当前状态（或手动 LLM 等待）刷新主体颜色与呼吸/脉冲边框"""
+        kind = "thinking" if self._llm_busy else self._status_kind(self._last_status)
+        colors = {
+            "recording": STATUS_COLOR_RECORDING,
+            "thinking": STATUS_COLOR_THINKING,
+            "error": STATUS_COLOR_ERROR,
+            "success": STATUS_COLOR_SUCCESS,
+            "offline": STATUS_COLOR_OFFLINE,
+        }
+        c = colors.get(kind)
+        self._main.set_color(QColor(c) if c is not None else QColor(self._theme_color))
+        if kind == "recording":
+            self._start_pulse(PULSE_COLOR_RECORDING, PULSE_MS_RECORDING, "recording")
+        elif kind == "thinking":
+            self._start_pulse(PULSE_COLOR_THINKING, PULSE_MS_THINKING, "thinking")
+        else:
+            self._stop_pulse()
+
+    def _start_pulse(self, rgb, ms, kind):
+        if (self._pulse.isActive() and self._pulse_kind == kind
+                and self._pulse.interval() == ms):
+            return
+        self._pulse.stop()
+        self._pulse_kind = kind
+        self._pulse_color = QColor(rgb)
+        self._pulse_on = False
+        self._pulse.setInterval(ms)
+        self._main.set_border(None)
+        self._pulse.start(ms)
+
+    def _stop_pulse(self):
+        self._pulse.stop()
+        self._pulse_kind = None
+        self._pulse_on = False
+        self._main.set_border(None)
 
     # ========== layout ==========
 
@@ -1191,8 +1291,9 @@ class FloatingBallWindow(QWidget):
     # ---- 窄条眨眼 ----
 
     def _sync_blink(self):
-        """按当前形态/连接状态启停眨眼：仅“已连接 + 窄条可见”时运行"""
-        if self._main.paint_mode == "strip" and self._ble_connected:
+        """按当前形态/连接状态启停眨眼：已连接且圆球/窄条可见时运行"""
+        visible_face = self._main.paint_mode in ("ball", "strip")
+        if visible_face and self._ble_connected:
             if not self._blink_active and not self._blink_timer.isActive():
                 self._schedule_blink()
         else:
@@ -1202,12 +1303,12 @@ class FloatingBallWindow(QWidget):
                 self._main.set_blink(1.0)
 
     def _schedule_blink(self):
-        if self._main.paint_mode != "strip" or not self._ble_connected:
+        if self._main.paint_mode not in ("ball", "strip") or not self._ble_connected:
             return
         self._blink_timer.start(random.randint(BLINK_MIN_MS, BLINK_MAX_MS))
 
     def _start_blink(self):
-        if self._main.paint_mode != "strip" or not self._ble_connected:
+        if self._main.paint_mode not in ("ball", "strip") or not self._ble_connected:
             return
         self._blink_active = True
         self._blink_start = time.perf_counter()
@@ -1860,8 +1961,11 @@ class FloatingBallWindow(QWidget):
 
     def _invalidate_llm(self):
         """作废还在路上的手动 LLM 结果（新文本到达 / 清空时）"""
+        was_busy = self._llm_busy
         self._llm_seq += 1
         self._llm_busy = False
+        if was_busy:
+            self._apply_status_visual()
 
     def _start_llm(self, cb, text, label="", pending_text="整理中…"):
         """在后台线程跑 LLM 调用，完成后经信号回到主线程更新 UI。
@@ -1875,6 +1979,7 @@ class FloatingBallWindow(QWidget):
         self._llm_seq += 1
         seq = self._llm_seq
         self._edit.setPlainText(pending_text)
+        self._apply_status_visual()
 
         def worker():
             try:
@@ -1892,6 +1997,7 @@ class FloatingBallWindow(QWidget):
         if seq != self._llm_seq:
             return  # 已被新文本或清除作废
         self._llm_busy = False
+        self._apply_status_visual()
         if isinstance(result, dict) and "__error__" in result:
             self._edit.setPlainText(original)
             self.show_toast(result["__error__"])
@@ -1916,7 +2022,8 @@ class FloatingBallWindow(QWidget):
 
     def _pulse_tick(self):
         self._pulse_on = not self._pulse_on
-        c = QColor(255, 100, 100, 200 if self._pulse_on else 100)
+        c = QColor(self._pulse_color)
+        c.setAlpha(200 if self._pulse_on else 100)
         self._main.set_border(c)
 
     # ========== paint (background rect removed) ==========
@@ -1952,7 +2059,7 @@ class _Ball(QWidget):
     def __init__(self, parent, text=""):
         super().__init__(parent)
         self._text = text
-        self._color = QColor(160, 220, 245, 200)
+        self._color = QColor(*theme_rgba(DEFAULT_THEME))
         self._border = None
         self._hovered = False
         self._pressed = False
@@ -1980,6 +2087,7 @@ class _Ball(QWidget):
         self._magnet = 0.0
         self._magnet_edge = None
         self._peel = 0.0
+        self._blink = 1.0
         self.setFixedSize(56, 56)
         self.update()
 
@@ -2037,9 +2145,10 @@ class _Ball(QWidget):
     def set_blink(self, openness):
         openness = _clampf(openness, 0.12, 1.0)
         if abs(openness - self._blink) < 0.005:
+            self._blink = openness
             return
         self._blink = openness
-        if self.paint_mode == "strip":
+        if self.paint_mode in ("strip", "ball"):
             self.update()
 
     # ---- 原有接口 ----
@@ -2136,13 +2245,8 @@ class _Ball(QWidget):
             p.setFont(f)
             p.drawText(self.rect(), Qt.AlignCenter, self._text)
 
-        # BLE connected indicator: green dot at ball center
-        if self._connected:
-            s = 8
-            cx2, cy2 = w // 2, h // 2
-            p.setBrush(QColor(0, 200, 0, 220))
-            p.setPen(Qt.NoPen)
-            p.drawEllipse(QRectF(cx2 - s / 2.0, cy2 - s / 2.0, s, s))
+        # 圆球中心同样画两只眼睛（已连接睁眼可眨眼 / 断开闭眼变淡）
+        self._paint_face_eyes(p, cx, cy, BALL_EYE_W, BALL_EYE_H, BALL_EYE_GAP)
 
     def _paint_rounded_body(self, p, rect, rad, base, border):
         cx, cy = rect.center().x(), rect.center().y()
@@ -2174,28 +2278,32 @@ class _Ball(QWidget):
 
     def _paint_strip_eyes(self, p, rect):
         """窄条上的两只眼睛：居中并排；已连接睁眼（可眨眼），断开闭眼变淡。"""
-        cx, cy = rect.center().x(), rect.center().y()
+        gap = EYE_GAP_HORIZONTAL if self._edge in ("top", "bottom") else EYE_GAP
+        self._paint_face_eyes(p, rect.center().x(), rect.center().y(),
+                              EYE_W, EYE_H, gap)
+
+    def _paint_face_eyes(self, p, cx, cy, ew, eh, gap):
+        """通用双眼绘制（圆球与窄条共用）"""
         connected = self._connected
         p.setPen(Qt.NoPen)
         if connected:
             openness = _clampf(self._blink, 0.0, 1.0)
-            cur_h = max(1.1, EYE_H * openness)
+            cur_h = max(1.1, eh * openness)
             eye_color = QColor(15, 36, 51, 230)
             glint_color = QColor(255, 255, 255, 220)
         else:
             openness = 0.0
-            cur_h = 1.1
+            cur_h = max(1.1, eh * 0.14)
             eye_color = QColor(15, 36, 51, 120)
             glint_color = None
-        gap = EYE_GAP_HORIZONTAL if self._edge in ("top", "bottom") else EYE_GAP
         for side in (-1.0, 1.0):
-            ex = cx + side * (gap / 2.0 + EYE_W / 2.0)
+            ex = cx + side * (gap / 2.0 + ew / 2.0)
             p.setBrush(eye_color)
-            p.drawEllipse(QRectF(ex - EYE_W / 2.0, cy - cur_h / 2.0, EYE_W, cur_h))
+            p.drawEllipse(QRectF(ex - ew / 2.0, cy - cur_h / 2.0, ew, cur_h))
             if glint_color is not None and openness > 0.6:
-                gs = 1.1
+                gs = max(1.1, ew * 0.34)
                 p.setBrush(glint_color)
-                p.drawEllipse(QRectF(ex - EYE_W * 0.24,
+                p.drawEllipse(QRectF(ex - ew * 0.24,
                                      cy - cur_h * 0.26, gs, gs))
 
     def _paint_body_blob(self, p, base, border):
@@ -2226,8 +2334,20 @@ class _FuncBtn(QPushButton):
         self.setFixedSize(44, 28)
         self.setCursor(Qt.PointingHandCursor)
         self._hover = False
+        self._base_color = QColor(*theme_rgba(DEFAULT_THEME))
+        self._hover_color = QColor(*theme_rgba(DEFAULT_THEME))
+        self._border_color = QColor(*theme_rgba(DEFAULT_THEME))
+        self.set_theme(QColor(*theme_rgba(DEFAULT_THEME)))
         self.setMouseTracking(True)
         self.setStyleSheet("background:transparent;border:none;color:" + C_TEXT.name() + ";font-size:11px;")
+
+    def set_theme(self, color):
+        self._base_color = QColor(color)
+        self._hover_color = color.darker(112)
+        self._hover_color.setAlpha(220)
+        self._border_color = color.darker(96)
+        self._border_color.setAlpha(80)
+        self.update()
 
     def enterEvent(self, e):
         self._hover = True
@@ -2242,10 +2362,10 @@ class _FuncBtn(QPushButton):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        base = QColor(160, 215, 242, 200) if not self._hover else QColor(135, 206, 235, 220)
+        base = self._hover_color if self._hover else self._base_color
         # pill shape
         p.setBrush(base)
-        p.setPen(QPen(QColor(155, 210, 240, 80), 1))
+        p.setPen(QPen(self._border_color, 1))
         p.drawRoundedRect(2, 2, self.width() - 4, self.height() - 4, 8, 8)
         # text
         p.setPen(C_TEXT)

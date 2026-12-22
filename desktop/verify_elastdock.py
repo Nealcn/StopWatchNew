@@ -1215,8 +1215,13 @@ def case_strip_eyes():
     scr = app.primaryScreen().availableGeometry()
     # 自由圆球（未停靠）不启动眨眼
     b0 = new_ball(scr.left() + 200, scr.top() + 200)
+    check("未连接自由圆球不启动眨眼", not b0._blink_timer.isActive())
     b0.set_connected(True)
-    check("自由圆球不启动眨眼定时器", not b0._blink_timer.isActive())
+    check("已连接自由圆球启动眨眼定时器", b0._blink_timer.isActive())
+    b0._blink_timer.stop()
+    b0._blink_active = False
+    b0._main.set_blink(1.0)
+    app.processEvents()
     img_ball = b0._main.grab().toImage()
     xs = []
     for yy in range(56):
@@ -1301,9 +1306,13 @@ def case_strip_eyes():
     press(b, c)
     release(b, c)
     wait_anim_done(b)
-    check("回到自由圆球后停止眨眼",
-          not b._docked and not b._blink_timer.isActive() and not b._blink_active,
-          f"docked={b._docked} timer={b._blink_timer.isActive()} active={b._blink_active}")
+    check("回到自由圆球后仍保持眨眼（圆球也有眼睛）",
+          not b._docked and b._main.paint_mode == "ball" and b._blink_timer.isActive(),
+          f"docked={b._docked} mode={b._main.paint_mode} timer={b._blink_timer.isActive()}")
+    b.set_connected(False)
+    check("断开连接后圆球停止眨眼",
+          not b._blink_timer.isActive() and not b._blink_active,
+          f"timer={b._blink_timer.isActive()} active={b._blink_active}")
     close_ball(b)
 
     # 上下横条：眼睛间距比竖条更大

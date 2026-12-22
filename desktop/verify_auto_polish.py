@@ -30,6 +30,8 @@ sys.modules["bleak.backends.device"].BLEDevice = object
 sys.modules["bleak.exc"].BleakError = Exception
 
 from voicestick.coordinator import Coordinator  # noqa: E402
+from voicestick import coordinator as coord_mod  # noqa: E402
+from voicestick import asr_protocol as proto  # noqa: E402
 from voicestick.asr_protocol import AsrSegment  # noqa: E402
 from voicestick.llm_translation_client import LLMTranslationClient  # noqa: E402
 from voicestick import llm_translation_client as llm_mod  # noqa: E402
@@ -212,6 +214,8 @@ async def case_success():
     check("成功-预览为成稿", prev == "后天下午三点与客户开会。", f"实际={prev!r}")
     check("成功-状态含（已润色）",
           any("（已润色）" in s for s in statuses), f"状态={statuses}")
+    check("成功-成稿等待期间发出成稿中状态（思考色）",
+          any(s == "成稿中…" for s in statuses), f"状态={statuses}")
     check("成功-固件通知早于成稿调用",
           order and order[0] == "ui_state" and "llm" in order, f"顺序={order}")
 
@@ -509,6 +513,95 @@ async def case_generic_response_segments():
     check("通用格式-on_final 收到文本", finals == ["后天提醒我"], f"实际={finals}")
 
 
+async def case_thinking_statuses():
+    """状态流转：录音结束进入识别中（思考色），成稿中同色不闪"""
+    print("\n[用例] 识别/成稿阶段状态文案")
+    coord, ble, asr = make_coordinator()
+    asr._ws = types.SimpleNamespace(closed=True)
+    coord._session_ready.set()
+    statuses = []
+    coord.on_status = statuses.append
+    await coord._stream_finish()
+    check("流结束发出「识别中…」", statuses == ["识别中…"], f"状态={statuses}")
+
+    coord2, ble2, asr2 = make_coordinator()
+    coord2._session_ready.clear()
+    statuses2 = []
+    coord2.on_status = statuses2.append
+    orig_wait = asyncio.wait_for
+
+    async def short_wait(aw, timeout):
+        return await orig_wait(aw, timeout=0.02)
+
+    asyncio.wait_for = short_wait
+    try:
+        await coord2._stream_finish()
+    finally:
+        asyncio.wait_for = orig_wait
+    check("会话未就绪超时→识别中后转为错误状态",
+          statuses2 and statuses2[0] == "识别中…"
+          and statuses2[-1].startswith("错误"),
+          f"状态={statuses2}")
+
+    # 空/异常格式 final：必须复位到就绪，不能卡在紫色思考态
+    coord3, _, _ = make_coordinator()
+    statuses3 = []
+    coord3.on_status = statuses3.append
+    await coord3._on_asr_final('{"foo": 1}')
+    check("无 text 的 JSON final 也会复位到就绪",
+          statuses3 == ["就绪"], f"状态={statuses3}")
+    coord4, _, _ = make_coordinator()
+    statuses4 = []
+    coord4.on_status = statuses4.append
+    await coord4._on_asr_final("   ")
+    check("空白 final 复位到就绪", statuses4 == ["就绪"], f"状态={statuses4}")
+
+    # ASR 客户端：final 文本为空也要触发 on_final("")
+    from voicestick.asr_client import AsrClient
+    client = AsrClient.__new__(AsrClient)
+    client.on_partial = None
+    client.on_segment = None
+    client.on_error = None
+    finals = []
+    client.on_final = lambda t: finals.append(t)
+    client._handle_event(proto.AsrEventResponse(
+        event_id=proto.EVENT_ASR_RESPONSE, payload_text=""))
+    check("事件格式空 final 触发 on_final('')", finals == [""], f"实际={finals}")
+    finals.clear()
+    client._handle_asr_response(proto.AsrResponse(
+        is_error=False, is_final=True, text="", raw=""))
+    check("通用格式空 final 触发 on_final('')", finals == [""], f"实际={finals}")
+
+    # final 丢失看门狗：超时自动回到就绪（缩短超时常量测试）
+    old_timeout = coord_mod.ASR_FINAL_TIMEOUT
+    coord_mod.ASR_FINAL_TIMEOUT = 0.05
+    try:
+        coord5, _, asr5 = make_coordinator()
+        asr5._ws = types.SimpleNamespace(closed=True)
+        coord5._session_ready.set()
+        statuses5 = []
+        coord5.on_status = statuses5.append
+        await coord5._stream_finish()
+        check("看门狗：流结束先进入识别中",
+              statuses5 == ["识别中…"], f"状态={statuses5}")
+        await asyncio.sleep(0.15)
+        check("看门狗：final 丢失超时后自动复位到就绪",
+              statuses5 == ["识别中…", "就绪"], f"状态={statuses5}")
+
+        coord6, _, asr6 = make_coordinator()
+        asr6._ws = types.SimpleNamespace(closed=True)
+        coord6._session_ready.set()
+        statuses6 = []
+        coord6.on_status = statuses6.append
+        await coord6._stream_finish()
+        await coord6._on_asr_final("")
+        await asyncio.sleep(0.15)
+        check("看门狗：收到 final 后取消，不会重复复位",
+              statuses6 == ["识别中…", "就绪"], f"状态={statuses6}")
+    finally:
+        coord_mod.ASR_FINAL_TIMEOUT = old_timeout
+
+
 async def main():
     await case_success()
     await case_fallbacks()
@@ -520,6 +613,7 @@ async def main():
     await case_merged_polish()
     await case_segments_isolation()
     await case_generic_response_segments()
+    await case_thinking_statuses()
 
     print(f"\n{'=' * 46}")
     print(f"通过 {len(PASSED)} 项，失败 {len(FAILED)} 项")

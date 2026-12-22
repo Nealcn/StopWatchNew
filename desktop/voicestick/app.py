@@ -70,6 +70,7 @@ class VoiceStickApp:
         self._tray: Optional[QSystemTrayIcon] = None
         self._tray_menu: Optional[QMenu] = None
         self._floatball = FloatingBallWindow()
+        self._floatball.set_theme(self._config.floatball_theme)
         self._floatball.position_changed.connect(self._save_floatball_pos)
         self._floatball.reconnect_requested.connect(self._force_reconnect)
         # LLM callbacks for 整理/翻译 buttons
@@ -320,6 +321,8 @@ class VoiceStickApp:
             # 按钮显隐：「成稿」与自动成稿共用同一个开关
             self._floatball.set_polish_enabled(self._config.enable_auto_polish)
             self._floatball.set_translate_enabled(self._config.enable_translation)
+            # 色系热生效
+            self._floatball.set_theme(self._config.floatball_theme)
 
     def _show_about(self):
         QMessageBox.about(
@@ -338,13 +341,17 @@ class VoiceStickApp:
     # ---- 回调 ----
 
     def _on_status(self, status: str):
+        self._last_status_text = status
         self._status_action.setText(f"状态: {status}")
         self._tray.setToolTip(f"Voice Cube — {status}")
         self._floatball.set_status(status)
         # "已复制" 状态 1 秒后自动恢复 "就绪"（替代 coordinator 中阻塞的 asyncio.sleep）
-        # 带「（已润色）」后缀的变体同样适用 —— 用 startswith 而非等值比较
+        # 带「（已润色）」后缀的变体同样适用 —— 用 startswith 而非等值比较。
+        # 只在状态仍是本次“已复制”时才复位，避免把 1 秒内新开始的录音/识别状态错误覆盖掉。
         if status.startswith("已复制"):
-            QTimer.singleShot(1000, lambda: self._on_status("就绪"))
+            QTimer.singleShot(
+                1000, lambda: self._on_status("就绪")
+                if getattr(self, "_last_status_text", "") == status else None)
 
     def _on_partial_text(self, text: str):
         self._floatball.set_partial_text(text)
