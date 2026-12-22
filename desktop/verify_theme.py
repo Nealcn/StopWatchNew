@@ -99,21 +99,53 @@ def case_themes_and_config():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def case_offline_palette():
+    print("\n[用例] 主题雾面离线色表")
+    expected = {
+        "ice_blue": (168, 198, 214, 160),
+        "mint": (170, 204, 194, 160),
+        "sakura": (212, 188, 198, 160),
+        "amber": (220, 200, 176, 160),
+    }
+    check("四种主题都有雾面离线色且值符合设计",
+          {k: themes.offline_rgba(k) for k in themes.BALL_THEMES} == expected,
+          f"{ {k: themes.offline_rgba(k) for k in themes.BALL_THEMES} }")
+    check("四种离线色互不相同",
+          len({themes.offline_rgba(k) for k in themes.BALL_THEMES}) == 4)
+    for k in themes.BALL_THEMES:
+        off = themes.offline_rgba(k)
+        ready = themes.theme_rgba(k)
+        chroma_off = max(off[:3]) - min(off[:3])
+        chroma_ready = max(ready[:3]) - min(ready[:3])
+        check(f"{k} 离线色不同于就绪主题色且更灰（低饱和）",
+              off[:3] != ready[:3] and chroma_off < chroma_ready
+              and off[3] == 160,
+              f"off={off} ready={ready} chroma={chroma_off}/{chroma_ready}")
+    check("未知主题离线色回退冰蓝",
+          themes.offline_rgba("nope") == expected["ice_blue"])
+
+
 def case_theme_apply():
-    print("\n[用例] 主题应用：圆球/窄条/按钮 + 状态语义色 + 断开灰色")
+    print("\n[用例] 主题应用：圆球/窄条/按钮 + 状态语义色 + 雾面离线色与慢呼吸")
     scr = app.primaryScreen().availableGeometry()
     b = new_ball(scr.left() + 300, scr.top() + 300)
-    # 未连接：不管当前状态名，默认用灰色
+    # 未连接：不管当前状态名，使用当前主题的雾面离线色 + 慢呼吸
     b._on_status("就绪")
-    check("未连接设备时默认色为灰色",
-          b._main._color.getRgb() == (160, 160, 160, 160),
+    check("未连接设备时默认显示冰蓝雾面离线色",
+          b._main._color.getRgb() == themes.offline_rgba("ice_blue"),
           f"color={b._main._color.getRgb()}")
+    check("未连接时慢呼吸激活（1600ms，kind=offline）",
+          b._pulse.isActive() and b._pulse.interval() == 1600
+          and b._pulse_kind == "offline",
+          f"active={b._pulse.isActive()} ms={b._pulse.interval()} kind={b._pulse_kind}")
 
     # 连接后用主题色
     b.set_connected(True)
     check("已连接就绪状态使用主题默认色（冰蓝）",
           b._main._color.getRgb() == themes.theme_rgba("ice_blue"),
           f"color={b._main._color.getRgb()}")
+    check("连接成功停止离线慢呼吸",
+          not b._pulse.isActive() and b._pulse_kind is None)
     for key in ("mint", "sakura", "amber", "ice_blue"):
         b.set_theme(key)
         check(f"切换到主题 {key} 圆球取主题色",
@@ -199,20 +231,61 @@ def case_theme_apply():
           and not b._pulse.isActive() and b._pulse_kind is None,
           f"{b._main._color.getRgb()} pulse={b._pulse.isActive()}")
 
-    # 断开连接 / 断开状态 → 灰色、闭眼、停止眨眼
+    # 断开连接 / 断开状态 → 当前主题雾面离线色 + 慢呼吸 + 闭眼、停止眨眼
     b.set_theme("sakura")
     b.set_connected(False)
-    check("断开连接后圆球变灰", b._main._color.getRgb() == (160, 160, 160, 160),
-          f"{b._main._color.getRgb()}")
+    check("断开连接后圆球变为樱花雾粉离线色",
+          b._main._color.getRgb() == themes.offline_rgba("sakura"),
+          f"{b._main._color.getRgb()} vs {themes.offline_rgba('sakura')}")
+    check("断开后离线慢呼吸激活（1600ms）",
+          b._pulse.isActive() and b._pulse.interval() == 1600
+          and b._pulse_kind == "offline"
+          and b._pulse_color.rgb() == QColor(*themes.offline_rgba("sakura")).rgb(),
+          f"active={b._pulse.isActive()} ms={b._pulse.interval()} "
+          f"kind={b._pulse_kind} pulse_color={b._pulse_color.getRgb()}")
     b._on_status("已断开（重连中…）")
-    check("断开状态文字也保持灰色",
-          b._main._color.getRgb() == (160, 160, 160, 160))
+    check("断开状态文字也保持樱花离线色与慢呼吸",
+          b._main._color.getRgb() == themes.offline_rgba("sakura")
+          and b._pulse.isActive() and b._pulse_kind == "offline")
     b._on_status("就绪")
-    check("未连接时就绪仍显示灰色",
-          b._main._color.getRgb() == (160, 160, 160, 160),
-          f"{b._main._color.getRgb()}")
+    check("未连接时就绪仍显示离线色",
+          b._main._color.getRgb() == themes.offline_rgba("sakura")
+          and b._pulse.isActive(),
+          f"{b._main._color.getRgb()} pulse={b._pulse.isActive()}")
+
+    # 离线时切换主题：主体色与呼吸脉冲色同步变化
+    b.set_theme("mint")
+    check("离线时切到薄荷主题，主体色与呼吸色同步变为雾绿灰",
+          b._main._color.getRgb() == themes.offline_rgba("mint")
+          and b._pulse.isActive() and b._pulse.interval() == 1600
+          and b._pulse_kind == "offline"
+          and b._pulse_color.rgb() == QColor(*themes.offline_rgba("mint")).rgb(),
+          f"color={b._main._color.getRgb()} pulse={b._pulse_color.getRgb()}")
+    b.set_theme("sakura")
+
     b.set_connected(True)
-    check("重新连接恢复主题色", b._main._color.getRgb() == themes.theme_rgba("sakura"))
+    check("重新连接恢复主题色并停止离线慢呼吸",
+          b._main._color.getRgb() == themes.theme_rgba("sakura")
+          and not b._pulse.isActive() and b._pulse_kind is None,
+          f"color={b._main._color.getRgb()} pulse={b._pulse.isActive()}")
+
+    # 离线态被录音/错误状态覆盖时，呼吸切换/停止符合语义
+    b.set_connected(False)
+    b._on_status("录音中…")
+    check("离线中开始录音：切为珊瑚橙快脉冲 500ms",
+          b._main._color.getRgb() == (255, 120, 70, 160)
+          and b._pulse.isActive() and b._pulse.interval() == 500
+          and b._pulse_kind == "recording",
+          f"color={b._main._color.getRgb()} ms={b._pulse.interval()} kind={b._pulse_kind}")
+    b._on_status("错误: 超时")
+    check("离线中错误态：红色静态、停止离线呼吸",
+          b._main._color.getRgb() == (255, 77, 79, 160)
+          and not b._pulse.isActive(),
+          f"color={b._main._color.getRgb()} pulse={b._pulse.isActive()}")
+    b.set_theme("sakura")
+    b.set_connected(True)
+    b._on_status("就绪")
+    app.processEvents()
 
     # 恢复兜底用主题色
     b._on_status("录音中…")
@@ -384,6 +457,7 @@ def case_settings_dialog():
 def main():
     try:
         case_themes_and_config()
+        case_offline_palette()
         case_theme_apply()
         case_manual_llm_thinking()
         case_ball_eyes()

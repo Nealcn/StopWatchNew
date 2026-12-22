@@ -13,7 +13,9 @@ from PyQt5.QtGui import QPainter, QColor, QPen, QRadialGradient, QFont, QTextCur
 import ctypes.wintypes
 import ctypes
 
-from ..themes import DEFAULT_THEME, normalize_theme_key, panel_colors, theme_rgba
+from ..themes import (
+    DEFAULT_THEME, normalize_theme_key, offline_rgba, panel_colors, theme_rgba,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +95,13 @@ BLINK_MS = 180.0          # 一次眨眼时长
 BLINK_MIN_MS = 3200       # 两次眨眼最小间隔
 BLINK_MAX_MS = 5600       # 两次眨眼最大间隔
 
+# 待机形体呼吸（仅已连接且空闲时运行；独立低频定时器，暂停即停，性能优先）
+BREATH_PERIOD_MS = 4000.0  # 一次完整长短/胀缩周期（约 15 次/分钟）
+BREATH_TICK_MS = 40        # 25fps：4s 慢变化足够顺滑，比 60fps 省 37% 刷新
+BREATH_RAMP_MS = 280.0     # 启停渐入渐出时长，避免形变突兀
+BREATH_STRIP_AMP = 0.10    # 窄条长度 80px ↔ 72~88px
+BREATH_BALL_AMP = 0.045    # 小球直径 44px ↔ 约 42~46px
+
 SPRING_K_POS = 260.0      # 位置弹簧刚度（ω0≈16.1）
 SPRING_C_POS = 26.0       # 位置阻尼（ζ≈0.81，60px 吸附过冲约 1.7px）
 SPRING_K_MORPH = 220.0    # 停靠形变过渡（ζ≈0.74，约 2.9% 过冲）
@@ -169,16 +178,16 @@ C_RECT_FILL = QColor(190, 225, 245, 30)
 C_RECT_BORDER = QColor(150, 200, 230, 64)
 C_TOAST_BG = QColor(40, 40, 40, 165)
 
-# 语义状态色（圆球/窄条主体色）：录音珊瑚橙、思考紫、错误红、成功绿、离线灰
+# 语义状态色（圆球/窄条主体色）：录音珊瑚橙、思考紫、错误红、成功绿；离线色随主题雾面色
 STATUS_COLOR_RECORDING = QColor(255, 120, 70, 160)
 STATUS_COLOR_THINKING = QColor(155, 123, 255, 160)
 STATUS_COLOR_ERROR = QColor(255, 77, 79, 160)
 STATUS_COLOR_SUCCESS = QColor(50, 200, 120, 160)
-STATUS_COLOR_OFFLINE = QColor(160, 160, 160, 160)
 PULSE_COLOR_RECORDING = QColor(255, 120, 70)
 PULSE_COLOR_THINKING = QColor(155, 123, 255)
 PULSE_MS_RECORDING = 500
 PULSE_MS_THINKING = 900
+PULSE_MS_OFFLINE = 1600
 
 # ---- cross-thread bridge ----
 class _Bridge(QObject):
@@ -352,6 +361,16 @@ class FloatingBallWindow(QWidget):
         self._blink_timer.timeout.connect(self._start_blink)
         self._blink_active = False
         self._blink_start = 0.0
+
+        # 待机形体呼吸：与状态脉冲/眨眼分离，只在已连接 + 就绪时运行
+        self._breath_timer = QTimer(self)
+        self._breath_timer.setInterval(BREATH_TICK_MS)
+        self._breath_timer.timeout.connect(self._breath_tick)
+        self._breath_clock = QElapsedTimer()
+        self._breath_clock.start()
+        self._breath_active = False
+        self._breath_env = 0.0
+        self._breath_phase = 0.0
 
         self._apply_theme_panel()
 
@@ -563,44 +582,100 @@ class FloatingBallWindow(QWidget):
             return "offline"
         return "ready"
 
-    def _status_color(self, s):
-        kind = self._status_kind(s)
+    def _kind_color(self, kind):
+        """语义状态对应的主体色；offline 跟随当前主题的雾面离线色"""
+        if kind == "offline":
+            return QColor(*offline_rgba(self._theme_key))
         colors = {
             "recording": STATUS_COLOR_RECORDING,
             "thinking": STATUS_COLOR_THINKING,
             "error": STATUS_COLOR_ERROR,
             "success": STATUS_COLOR_SUCCESS,
-            "offline": STATUS_COLOR_OFFLINE,
         }
         c = colors.get(kind)
-        return QColor(c) if c is not None else QColor(self._theme_color)
+        return QColor(c) if c is not None else None
+
+    def _status_color(self, s):
+        c = self._kind_color(self._status_kind(s))
+        return c if c is not None else QColor(self._theme_color)
 
     def _apply_status_visual(self):
         """按当前状态（或手动 LLM 等待）刷新主体颜色与呼吸/脉冲边框"""
         kind = "thinking" if self._llm_busy else self._status_kind(self._last_status)
-        colors = {
-            "recording": STATUS_COLOR_RECORDING,
-            "thinking": STATUS_COLOR_THINKING,
-            "error": STATUS_COLOR_ERROR,
-            "success": STATUS_COLOR_SUCCESS,
-            "offline": STATUS_COLOR_OFFLINE,
-        }
-        c = colors.get(kind)
-        self._main.set_color(QColor(c) if c is not None else QColor(self._theme_color))
+        c = self._kind_color(kind)
+        if c is None:
+            c = QColor(self._theme_color)
+        self._main.set_color(c)
         if kind == "recording":
             self._start_pulse(PULSE_COLOR_RECORDING, PULSE_MS_RECORDING, "recording")
         elif kind == "thinking":
             self._start_pulse(PULSE_COLOR_THINKING, PULSE_MS_THINKING, "thinking")
+        elif kind == "offline":
+            self._start_pulse(c, PULSE_MS_OFFLINE, "offline")
         else:
             self._stop_pulse()
+        self._sync_breath()
+
+    # ---- 待机形体呼吸（已连接 + 就绪；窄条长短 / 小球胀缩）----
+
+    def _breath_wanted(self):
+        """当前是否应该运行待机呼吸；拖拽/停靠变形/非就绪状态一律暂停"""
+        if not self._ble_connected or self._llm_busy:
+            return False
+        if self._drag_mode is not None:
+            return False
+        if self._dock_anim is not None or self._main.paint_mode == "blob":
+            return False
+        if self._main.paint_mode not in ("ball", "strip"):
+            return False
+        if not self.isVisible():
+            return False
+        return self._status_kind(self._last_status) == "ready"
+
+    def _sync_breath(self):
+        """按当前状态启停待机呼吸定时器（暂停时先渐出到 0 再停表，不空转）"""
+        want = self._breath_wanted()
+        if want == self._breath_active:
+            if want and not self._breath_timer.isActive():
+                self._breath_clock.restart()
+                self._breath_timer.start()
+            return
+        self._breath_active = want
+        if want:
+            if not self._breath_timer.isActive():
+                self._breath_clock.restart()
+                self._breath_env = 0.0
+                self._breath_timer.start()
+        elif not self._breath_timer.isActive():
+            self._breath_env = 0.0
+            self._main.set_breath(0.0)
+
+    def _breath_tick(self):
+        dt_ms = self._breath_clock.restart()
+        dt_ms = min(max(float(dt_ms), 1.0), 120.0)  # 休眠唤醒后不跳变
+        step = dt_ms / BREATH_RAMP_MS
+        if self._breath_active:
+            self._breath_env = min(1.0, self._breath_env + step)
+        else:
+            self._breath_env = max(0.0, self._breath_env - step)
+        if not self._breath_active and self._breath_env <= 0.0:
+            self._breath_timer.stop()
+            self._main.set_breath(0.0)
+            return
+        self._breath_phase = (self._breath_phase + dt_ms) % BREATH_PERIOD_MS
+        value = (math.sin(2.0 * math.pi * self._breath_phase / BREATH_PERIOD_MS)
+                 * self._breath_env)
+        self._main.set_breath(value)
 
     def _start_pulse(self, rgb, ms, kind):
+        pc = QColor(rgb)
         if (self._pulse.isActive() and self._pulse_kind == kind
-                and self._pulse.interval() == ms):
+                and self._pulse.interval() == ms
+                and self._pulse_color.rgb() == pc.rgb()):
             return
         self._pulse.stop()
         self._pulse_kind = kind
-        self._pulse_color = QColor(rgb)
+        self._pulse_color = pc
         self._pulse_on = False
         self._pulse.setInterval(ms)
         self._main.set_border(None)
@@ -622,6 +697,7 @@ class FloatingBallWindow(QWidget):
         self._main.move(SHADOW_R, SHADOW_R)
         self._sync_pos()
         self._sync_blink()
+        self._sync_breath()
 
     def _show(self, text):
         # 新结果到达时退出编辑态（丢弃未提交的编辑，用新文本覆盖）
@@ -1083,6 +1159,7 @@ class FloatingBallWindow(QWidget):
             self._dock_x = int(x) + win_w // 2
             self._dock_y = -1
         self._sync_blink()
+        self._sync_breath()
 
     def _clamp(self, emit=True):
         """把窗口夹回屏幕内。只有真的移动了才发 position_changed（避免每次 partial 写盘）"""
@@ -1377,6 +1454,7 @@ class FloatingBallWindow(QWidget):
         self._reset_deform()
         self._main.use_blob_widget(int(w0), int(h0))
         self._sync_blink()
+        self._sync_breath()
         self.setMinimumSize(0, 0)
         self.setMaximumSize(16777215, 16777215)
         self._dock_anim = {
@@ -1421,6 +1499,7 @@ class FloatingBallWindow(QWidget):
         self._reset_deform()
         self._main.use_blob_widget(int(w0), int(h0))
         self._sync_blink()
+        self._sync_breath()
         self.setMinimumSize(0, 0)
         self.setMaximumSize(16777215, 16777215)
         self._dock_anim = {
@@ -1504,6 +1583,7 @@ class FloatingBallWindow(QWidget):
             self.move(ex, ey)
             self._win_x, self._win_y = float(ex), float(ey)
         self._sync_blink()
+        self._sync_breath()
         if emit and a.get("emit", True):
             self.position_changed.emit()
 
@@ -1572,6 +1652,11 @@ class FloatingBallWindow(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         self._force_topmost()
+        self._sync_breath()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self._sync_breath()
 
     # ========== events (drag on main ball only) ==========
 
@@ -1613,6 +1698,7 @@ class FloatingBallWindow(QWidget):
             self._drag_mode = "free"
             self._drag_raw = [float(self.x()), float(self.y())]
             self._pickup_jelly()
+        self._sync_breath()
 
     def mouseMoveEvent(self, e):
         mode = self._drag_mode
@@ -1791,6 +1877,7 @@ class FloatingBallWindow(QWidget):
         if mode is None:
             return
         self._drag_mode = None
+        self._sync_breath()
         if mode == "dock_expanded":
             # 沿边滑动结束：保留新位置并通知保存（向内拖动已在 move 中转 free）
             moved = (self.x(), self.y()) != (self._strip_base[0], self._strip_base[1])
@@ -2074,6 +2161,7 @@ class _Ball(QWidget):
         self._magnet = 0.0
         self._magnet_edge = None
         self._blink = 1.0
+        self._breath = 0.0        # 待机呼吸值 -1..1（负=收短/缩小，正=伸长/放大）
         self.setFixedSize(56, 56)  # BALL_R*2 + shadow margin
         self.setCursor(Qt.PointingHandCursor)
         self.setMouseTracking(True)
@@ -2151,6 +2239,15 @@ class _Ball(QWidget):
         if self.paint_mode in ("strip", "ball"):
             self.update()
 
+    def set_breath(self, value):
+        """待机形体呼吸：-1..1，ball 缩放半径 / strip 伸缩长度"""
+        value = _clampf(value, -1.0, 1.0)
+        if value == self._breath:
+            return
+        self._breath = value
+        if self.paint_mode in ("strip", "ball"):
+            self.update()
+
     # ---- 原有接口 ----
 
     def mouseDoubleClickEvent(self, event):
@@ -2208,9 +2305,11 @@ class _Ball(QWidget):
                 sx *= 1.0 - 0.03 * m
         cx = w / 2.0 + dx
         cy = h / 2.0 + dy
+        # 待机呼吸：半径轻缩放（±4.5%），圆心与双眼保持不动
+        breath_scale = 1.0 + BREATH_BALL_AMP * self._breath
         # 限制在控件范围内（拖拽形变 + 磁吸叠加时也不被裁切）
-        rx = max(1.0, min(BALL_R * sx, w / 2.0 - abs(dx)))
-        ry = max(1.0, min(BALL_R * sy, h / 2.0 - abs(dy)))
+        rx = max(1.0, min(BALL_R * sx * breath_scale, w / 2.0 - abs(dx)))
+        ry = max(1.0, min(BALL_R * sy * breath_scale, h / 2.0 - abs(dy)))
         rect = QRectF(cx - rx, cy - ry, rx * 2.0, ry * 2.0)
 
         # 磁吸提示：轻微外发光
@@ -2271,6 +2370,16 @@ class _Ball(QWidget):
         ww, wh = self.width(), self.height()
         edge = self._edge
         sx, sy, sw, sh = _strip_rect(edge, ww, wh, self._hover_t, self._peel)
+        # 待机呼吸：仅沿边长度伸缩（厚度不变），以锚点中心对称，不移动/缩放窗口
+        len_scale = 1.0 + BREATH_STRIP_AMP * self._breath
+        if edge in ("left", "right"):
+            new_sh = sh * len_scale
+            sy += (sh - new_sh) / 2.0
+            sh = new_sh
+        else:
+            new_sw = sw * len_scale
+            sx += (sw - new_sw) / 2.0
+            sw = new_sw
         rect = QRectF(sx, sy, sw, sh)
         rad = min(sw, sh) / 2.0
         self._paint_rounded_body(p, rect, rad, base, border)

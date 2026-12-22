@@ -20,6 +20,19 @@ def theme_rgba(key):
     return BALL_THEMES[normalize_theme_key(key)]["color"]
 
 
+# 离线态（未连接/断开）配色：跟随色系的低饱和雾面色
+OFFLINE_COLORS = {
+    "ice_blue": (168, 198, 214, 160),
+    "mint": (170, 204, 194, 160),
+    "sakura": (212, 188, 198, 160),
+    "amber": (220, 200, 176, 160),
+}
+
+
+def offline_rgba(key):
+    return OFFLINE_COLORS[normalize_theme_key(key)]
+
+
 def theme_name(key) -> str:
     return BALL_THEMES[normalize_theme_key(key)]["name"]
 
