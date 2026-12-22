@@ -155,12 +155,12 @@ void Es8311AudioCodec::CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gp
     ESP_LOGI(TAG, "Duplex channels created");
 }
 
-void Es8311AudioCodec::SetOutputVolume(int volume) {
+void Es8311AudioCodec::SetOutputVolume(int volume, bool save) {
     std::lock_guard<std::mutex> lock(data_if_mutex_);
     if (dev_ != nullptr) {
         ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(dev_, volume));
     }
-    AudioCodec::SetOutputVolume(volume);
+    AudioCodec::SetOutputVolume(volume, save);
 }
 
 void Es8311AudioCodec::EnableInput(bool enable) {

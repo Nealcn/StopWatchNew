@@ -172,9 +172,54 @@ def case_auto_reconnect_survives_scan_error():
           f"connected={ble.is_connected} scans={ble.scan_calls}")
     check("第一次扫描异常后进入下一轮并成功匹配配对设备",
           ble.scan_calls == 2, f"scan_calls={ble.scan_calls}")
-    check("直连失败后通过扫描到的地址完成连接",
-          ("11:22:33:44:55:66", 15.0) in ble.connect_calls,
+    check("直连快速路径 2s 超时，扫描到后 8s 超时完成连接",
+          ble.connect_calls == [("AA:BB:CC:DD:EE:FF", 2.0), ("11:22:33:44:55:66", 8.0)],
           f"connect_calls={ble.connect_calls}")
+
+
+class FakeBleEventDriven:
+    """事件驱动：scan_until 发现即返回设备对象，connect 直接复用 BLEDevice 不再重扫"""
+
+    def __init__(self):
+        self.is_connected = False
+        self._last_address = "AA:BB:CC:DD:EE:FF"
+        self._device_name = "VS-1234"
+        self.connect_calls = []
+        self.scan_until_calls = 0
+        self.device_obj = object()
+
+    async def connect(self, address, name="", timeout=15.0, device=None):
+        self.connect_calls.append((address, timeout, device))
+        if address == "11:22:33:44:55:66":
+            self.is_connected = True
+
+    async def scan_until(self, match_fn, timeout=None):
+        self.scan_until_calls += 1
+        info = {"address": "11:22:33:44:55:66", "name": "VS-1234", "device": self.device_obj}
+        # 校验匹配函数能识别新命名 VS-XXXX
+        if match_fn(info):
+            return info
+        return None
+
+
+def case_event_driven_reconnect_fast():
+    print("\n[用例] 事件驱动扫描：直连 2s 超时 → scan_until 发现即连并复用 device")
+    ble = FakeBleEventDriven()
+    app = make_app(ble, paired=["1234"],
+                   last_addr="AA:BB:CC:DD:EE:FF", last_name="VS-1234")
+    with _FastSleep():
+        asyncio.run(VoiceStickApp._auto_reconnect(app))
+    check("auto_reconnect 使用 scan_until 并连上",
+          ble.is_connected and ble.scan_until_calls == 1,
+          f"connected={ble.is_connected} scan_until={ble.scan_until_calls}")
+    check("直连快速路径 2s 超时，扫描回调复用 BLEDevice 连接",
+          ble.connect_calls == [("AA:BB:CC:DD:EE:FF", 2.0, None),
+                                ("11:22:33:44:55:66", 8.0, ble.device_obj)],
+          f"connect_calls={ble.connect_calls}")
+    check("设备 ID 解析兼容 VS-XXXX 新命名",
+          VoiceStickApp._device_id_of("VS-1234", "11:22:33:44:55:66") == "1234"
+          and VoiceStickApp._device_id_of("VSA4AA", "28:84:85:43:A4:AA") == "A4AA",
+          "VS- 前缀与地址后 4 位回退")
 
 
 def case_auto_reconnect_survives_connect_error():
@@ -380,6 +425,7 @@ def case_ble_stale_disconnect_callback():
 
 def main():
     case_auto_reconnect_survives_scan_error()
+    case_event_driven_reconnect_fast()
     case_auto_reconnect_survives_connect_error()
     case_scan_and_connect_retries_inside()
     case_force_reconnect_reschedules()

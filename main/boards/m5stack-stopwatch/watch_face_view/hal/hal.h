@@ -13,6 +13,7 @@
 
 #include "board.h"
 #include "audio/audio_codec.h"
+#include "settings.h"
 
 struct TimeHms {
     uint8_t hour = 0;
@@ -66,7 +67,7 @@ public:
     // 音量
     void setSpeakerVolume(int volume, bool saveToSettings = false) {
         auto* codec = Board::GetInstance().GetAudioCodec();
-        if (codec) codec->SetOutputVolume(volume);
+        if (codec) codec->SetOutputVolume(volume, saveToSettings);
     }
     int getSpeakerVolume(bool loadFromSettings = false) {
         auto* codec = Board::GetInstance().GetAudioCodec();
@@ -119,7 +120,13 @@ private:
         }
         struct timeval tv = {};
         tv.tv_sec = mktime(&tm);
-        return settimeofday(&tv, nullptr) == 0;
+        if (settimeofday(&tv, nullptr) != 0) {
+            return false;
+        }
+        // 持久化：无 RTC，重启后先恢复上次时间（联网后会被服务器时间覆盖校正）
+        Settings ts("time", true);
+        ts.SetString("epoch", std::to_string((long long)tv.tv_sec));
+        return true;
     }
 };
 

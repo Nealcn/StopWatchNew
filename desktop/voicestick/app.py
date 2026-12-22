@@ -260,7 +260,7 @@ class VoiceStickApp:
                 for d in devices:
                     name = d.get("name", "") or ""
                     addr = d.get("address", "")
-                    dev_id = name[3:] if (name.startswith("VS-") or name.startswith("VC-")) else addr.replace(":", "")[-4:]
+                    dev_id = self._device_id_of(name, addr)
                     if dev_id == device_id:
                         target = d
                         break
@@ -292,7 +292,7 @@ class VoiceStickApp:
         if dialog.exec() and dialog.selected_address:
             addr = dialog.selected_address
             name = dialog.selected_name
-            device_id = name[3:] if (name.startswith("VS-") or name.startswith("VC-")) else addr.replace(":", "")[-4:]
+            device_id = self._device_id_of(name, addr)
             if device_id not in self._config.paired_device_ids:
                 self._config.paired_device_ids.append(device_id)
                 self._config.save()
@@ -457,16 +457,42 @@ class VoiceStickApp:
         self._config.save()
 
 
+    @staticmethod
+    def _device_id_of(name: str, address: str) -> str:
+        """设备 ID：VS-/VC- 前缀取 name[3:]，否则取地址后 4 位（与配对/配置保持一致）"""
+        name = name or ""
+        if name.startswith(("VS-", "VC-")):
+            return name[3:]
+        return (address or "").replace(":", "")[-4:]
+
+    async def _find_paired_device(self, timeout=None):
+        """等待任一已配对设备广播出现（事件驱动：出现即返回，不等整段扫描窗口）"""
+        paired = set(self._config.paired_device_ids)
+        if not paired:
+            return None
+
+        def _match(d):
+            return self._device_id_of(d.get("name", ""), d.get("address", "")) in paired
+
+        if hasattr(self._ble, "scan_until"):
+            return await self._ble.scan_until(_match, timeout=timeout)
+        # 兼容不提供 scan_until 的旧实现/测试桩
+        devices = await self._ble.scan(timeout if timeout is not None else 3.0)
+        for d in devices:
+            if _match(d):
+                return d
+        return None
+
     async def _auto_reconnect(self):
-        """断连后持续自动重连：直连 → 扫描交替，退避 2s→5s→10s，
-        直到连上或应用退出。设备崩溃重启/重启较慢时不再放弃。
+        """断连后持续自动重连：2s 快速直连 → 事件驱动持续扫描（发现即连）。
+
+        设备未广播时不再每次盲等 8s + 固定 3s 扫描 + 最长 10s 退避；
+        手表一进入语音输入页并开始广播，通常 1~3 秒内即可连上。
         注意：此协程可能在外部被取消（_force_reconnect/_switch_device），
         必须用 try/except CancelledError 保证退出干净。
-
-        每轮连接/扫描异常（如 Windows 蓝牙栈偶发 OSError: 找不到元素）
-        只记录并继续下一轮，不能让整个重连任务退出 —— 否则小球会一直灰。
         """
-        delay = 2.0
+        delay = 0.5
+        first_direct = True
         try:
             while not self._ble.is_connected:
                 if self._switching_device:
@@ -476,20 +502,30 @@ class VoiceStickApp:
                 if not addr and not self._config.paired_device_ids:
                     return  # 没有可连的设备
                 try:
-                    if addr:
-                        await self._ble.connect(addr, name, timeout=8.0)
-                    if self._ble.is_connected:
-                        return
+                    # 快速直连：设备在广播 / 刚断线时最快恢复；没广播时 2s 就放弃转扫描
+                    if first_direct and addr:
+                        await self._ble.connect(addr, name, timeout=2.0)
+                        if self._ble.is_connected:
+                            return
+                    first_direct = False
                     if not self._switching_device and self._config.paired_device_ids:
-                        await self._scan_and_connect(retries=1)  # 每轮一次扫描
-                    if self._ble.is_connected:
-                        return
+                        found = await self._find_paired_device(timeout=60.0)
+                        if found is not None and not self._switching_device:
+                            dev = found.get("device")
+                            if dev is not None:
+                                await self._ble.connect(
+                                    found["address"], found.get("name", ""),
+                                    timeout=8.0, device=dev)
+                            else:
+                                await self._ble.connect(
+                                    found["address"], found.get("name", ""), timeout=8.0)
+                            if self._ble.is_connected:
+                                return
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
                     logger.warning("自动重连本轮异常（将继续重试）: %s", e)
                 await asyncio.sleep(delay)
-                delay = min(delay * 2, 10.0)
         except asyncio.CancelledError:
             logger.debug("自动重连被取消")
             raise
@@ -525,7 +561,7 @@ class VoiceStickApp:
             name = self._ble._device_name or self._config.last_connected_name
             try:
                 if addr:
-                    await self._ble.connect(addr, name, timeout=8.0)
+                    await self._ble.connect(addr, name, timeout=2.0)
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -546,41 +582,33 @@ class VoiceStickApp:
             self._schedule_reconnect(replace_current=True)
 
     async def _scan_and_connect(self, retries=3):
-        """扫描并连接第一个已配对设备（扫描不到自动重试）
-
-        扫描/连接抛异常时只记录并继续后续重试，避免异常冒泡终止自动重连。
-        """
+        """扫描并连接已配对设备（事件驱动扫描；保留 retries 参数兼容旧调用）"""
         if self._ble.is_connected:
             return
-        paired = set(self._config.paired_device_ids)
-        for attempt in range(retries):
+        for _attempt in range(max(1, retries)):
             if self._ble.is_connected:
                 return
-            await asyncio.sleep(1)  # 每次尝试前等设备就绪(广播间隔已加快,1s 足够)
             try:
-                devices = await self._ble.scan(3.0 if attempt == 0 else 5.0)
+                found = await self._find_paired_device(timeout=5.0)
             except asyncio.CancelledError:
                 logger.debug("扫描连接被取消")
                 raise
             except Exception as e:
-                logger.warning("BLE 扫描失败（第 %d/%d 次）: %s",
-                               attempt + 1, retries, e)
-                devices = []
-            for d in devices:
-                name = d.get("name", "") or ""
-                addr = d.get("address", "")
-                dev_id = name[3:] if (name.startswith("VS-") or name.startswith("VC-")) else addr.replace(":", "")[-4:]
-                if dev_id in paired:
-                    try:
-                        await self._ble.connect(d["address"], name)
-                    except asyncio.CancelledError:
-                        logger.debug("扫描连接被取消")
-                        raise
-                    except Exception as e:
-                        logger.warning("BLE 连接异常: %s", e)
-                    if self._ble.is_connected:
-                        return
-                    break
-            if attempt < retries - 1:
-                logger.info("扫描未匹配到设备，%.0f 秒后重试...", 3.0)
-                await asyncio.sleep(3)
+                logger.warning("BLE 扫描失败（将继续重试）: %s", e)
+                found = None
+            if found is not None:
+                dev = found.get("device")
+                try:
+                    if dev is not None:
+                        await self._ble.connect(found["address"], found.get("name", ""),
+                                                timeout=8.0, device=dev)
+                    else:
+                        await self._ble.connect(found["address"], found.get("name", ""))
+                except asyncio.CancelledError:
+                    logger.debug("扫描连接被取消")
+                    raise
+                except Exception as e:
+                    logger.warning("BLE 连接异常: %s", e)
+                if self._ble.is_connected:
+                    return
+            await asyncio.sleep(0.5)

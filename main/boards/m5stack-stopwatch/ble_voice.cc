@@ -5,6 +5,7 @@
  */
 #include "ble_voice.h"
 #include <esp_log.h>
+#include <esp_timer.h>
 
 #include <cstring>
 
@@ -39,10 +40,12 @@ constexpr ble_uuid128_t _chr_control_rx = BLE_UUID128_INIT(
 
 bool _initialized     = false;
 bool _connected       = false;
+bool _adv_allowed     = false;  // 仅语音输入页激活时允许广播（离开页面断开后不再乱广播）
 uint16_t _conn_handle = 0xffff;
 uint16_t _audio_attr_handle = 0;
 uint16_t _state_attr_handle = 0;
 char _device_name[20] = {};
+esp_timer_handle_t _adv_retry_timer = nullptr;
 
 BleVoice::ControlCallback _control_cb;
 BleVoice::ConnectCallback _connect_cb;
@@ -50,6 +53,41 @@ BleVoice::ConnectCallback _connect_cb;
 int ble_gap_event_cb(struct ble_gap_event* event, void* arg);
 int ble_svc_access_cb(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt* ctxt, void* arg);
 void nimble_host_task(void* param);
+void start_advertising();
+
+void adv_retry_timer_cb(void* arg)
+{
+    (void)arg;
+    if (_adv_allowed && !_connected) {
+        start_advertising();
+    }
+}
+
+void arm_adv_retry(uint32_t ms)
+{
+    if (_adv_retry_timer == nullptr) {
+        esp_timer_create_args_t args = {};
+        args.callback              = &adv_retry_timer_cb;
+        args.arg                   = nullptr;
+        args.dispatch_method       = ESP_TIMER_TASK;
+        args.name                  = "ble_adv_retry";
+        args.skip_unhandled_events = true;
+        if (esp_timer_create(&args, &_adv_retry_timer) != ESP_OK) {
+            _adv_retry_timer = nullptr;
+        }
+    }
+    if (_adv_retry_timer != nullptr) {
+        esp_timer_stop(_adv_retry_timer);
+        esp_timer_start_once(_adv_retry_timer, (uint64_t)ms * 1000);
+    }
+}
+
+void disarm_adv_retry()
+{
+    if (_adv_retry_timer != nullptr) {
+        esp_timer_stop(_adv_retry_timer);
+    }
+}
 
 // ---- GATT Service Definition ----
 const struct ble_gatt_svc_def _gatt_svcs[] = {
@@ -118,6 +156,9 @@ int ble_svc_access_cb(uint16_t conn_handle, uint16_t attr_handle, struct ble_gat
 
 void start_advertising()
 {
+    if (!_adv_allowed || _connected) {
+        return;  // 不在语音输入页 / 已连接：不允许广播
+    }
     ble_gap_adv_stop();  // 防止 BLE_HS_EBUSY
 
     struct ble_hs_adv_fields adv_fields;
@@ -133,6 +174,7 @@ void start_advertising()
 
     if (ble_gap_adv_set_fields(&adv_fields) != 0) {
         ESP_LOGE(_tag, "set adv fields failed");
+        arm_adv_retry(500);
         return;
     }
 
@@ -146,8 +188,10 @@ void start_advertising()
     int rc = ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, nullptr, BLE_HS_FOREVER, &adv_params, ble_gap_event_cb, nullptr);
     if (rc == 0) {
         ESP_LOGI(_tag, "advertising started as %s", _device_name);
+        disarm_adv_retry();
     } else {
-        ESP_LOGE(_tag, "advertising start failed: %d", rc);
+        ESP_LOGW(_tag, "advertising start failed: %d, retry in 500ms", rc);
+        arm_adv_retry(500);
     }
 }
 
@@ -158,6 +202,7 @@ int ble_gap_event_cb(struct ble_gap_event* event, void* arg)
         if (event->connect.status == 0) {
             _conn_handle = event->connect.conn_handle;
             _connected   = true;
+            disarm_adv_retry();
             ESP_LOGI(_tag, "connected, handle=%d", _conn_handle);
             if (_connect_cb) {
                 _connect_cb(true);
@@ -253,11 +298,12 @@ BleVoice& BleVoice::get()
 
 bool BleVoice::start()
 {
+    _adv_allowed = true;
     if (!_initialized) {
-        // 设备名 VS-XXXX（MAC 后 2 字节）
+        // 设备名 VS-XXXX（MAC 后 2 字节）；带横杠与桌面端配对过滤/标签一致，设备 ID 仍是 XXXX
         uint8_t mac[6] = {};
         esp_read_mac(mac, ESP_MAC_BT);
-        snprintf(_device_name, sizeof(_device_name), "VS%02X%02X", mac[4], mac[5]);
+        snprintf(_device_name, sizeof(_device_name), "VS-%02X%02X", mac[4], mac[5]);
 
         int rc = nimble_port_init();
         if (rc != 0) {
@@ -291,6 +337,8 @@ bool BleVoice::start()
 
 void BleVoice::stopAdvertising()
 {
+    _adv_allowed = false;
+    disarm_adv_retry();
     if (_initialized) {
         ble_gap_adv_stop();
     }

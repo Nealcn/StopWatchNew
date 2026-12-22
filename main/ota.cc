@@ -286,6 +286,11 @@ int Ota::TryCheckVersion(const std::string& url, int timeout_ms) {
             tv.tv_usec = (suseconds_t)((long long)ts % 1000) * 1000;  // 剩余的毫秒转换为微秒
             settimeofday(&tv, NULL);
             has_server_time_ = true;
+            // 持久化服务器时间：断网重启后仍能从上次对时时间继续走
+            {
+                Settings time_settings("time", true);
+                time_settings.SetString("epoch", std::to_string((long long)tv.tv_sec));
+            }
         }
     } else {
         ESP_LOGW(TAG, "No server_time section found!");

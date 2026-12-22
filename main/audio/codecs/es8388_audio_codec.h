@@ -32,7 +32,7 @@ public:
         gpio_num_t pa_pin, uint8_t es8388_addr, bool input_reference = false);
     virtual ~Es8388AudioCodec();
 
-    virtual void SetOutputVolume(int volume) override;
+    virtual void SetOutputVolume(int volume, bool save = true) override;
     virtual void EnableInput(bool enable) override;
     virtual void EnableOutput(bool enable) override;
 };

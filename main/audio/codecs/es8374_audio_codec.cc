@@ -131,9 +131,9 @@ void Es8374AudioCodec::CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gp
     ESP_LOGI(TAG, "Duplex channels created");
 }
 
-void Es8374AudioCodec::SetOutputVolume(int volume) {
+void Es8374AudioCodec::SetOutputVolume(int volume, bool save) {
     ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(output_dev_, volume));
-    AudioCodec::SetOutputVolume(volume);
+    AudioCodec::SetOutputVolume(volume, save);
 }
 
 void Es8374AudioCodec::EnableInput(bool enable) {

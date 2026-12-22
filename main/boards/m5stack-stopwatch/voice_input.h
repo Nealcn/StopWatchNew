@@ -291,7 +291,8 @@ private:
         lv_label_set_text(conn_label_, "Waiting for PC...");
         lv_obj_set_style_text_font(conn_label_, &lv_font_montserrat_14, 0);
         lv_obj_set_style_text_color(conn_label_, lv_color_hex(0xC8D2DC), 0);
-        lv_obj_align(conn_label_, LV_ALIGN_LEFT_MID, 24, 0);
+        lv_obj_set_style_text_align(conn_label_, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_align(conn_label_, LV_ALIGN_CENTER, 9, 0);  // 避开左侧绿点，在剩余区域居中
         lv_obj_set_width(conn_label_, 156);
         lv_label_set_long_mode(conn_label_, LV_LABEL_LONG_MODE_DOTS);
 
@@ -583,11 +584,7 @@ private:
         if (!conn_pill_ || !conn_dot_ || !conn_label_) return;
         lv_obj_set_style_bg_color(conn_dot_, lv_color_hex(connected ? kColorGreen : kColorMute), 0);
         if (connected) {
-            const char* name = framework::BleVoice::get().deviceName();
-            if (name == nullptr || name[0] == '\0') name = "Desktop";
-            char buf[48];
-            snprintf(buf, sizeof(buf), "%s  ·  Connected", name);
-            lv_label_set_text(conn_label_, buf);
+            lv_label_set_text(conn_label_, "Connected");
         } else {
             lv_label_set_text(conn_label_, "Waiting for PC...");
         }

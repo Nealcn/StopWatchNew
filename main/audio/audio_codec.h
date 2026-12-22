@@ -19,7 +19,7 @@ public:
     AudioCodec();
     virtual ~AudioCodec();
     
-    virtual void SetOutputVolume(int volume);
+    virtual void SetOutputVolume(int volume, bool save = true);
     virtual void SetInputGain(float gain);
     virtual void EnableInput(bool enable);
     virtual void EnableOutput(bool enable);

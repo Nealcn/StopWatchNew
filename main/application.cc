@@ -11,6 +11,9 @@
 #include "settings.h"
 
 #include <cstring>
+#include <cstdlib>
+#include <ctime>
+#include <sys/time.h>
 #include <esp_log.h>
 #include <esp_system.h>
 #include <cJSON.h>
@@ -97,6 +100,24 @@ void Application::Initialize() {
         ESP_LOGI(TAG, "watch_net: always_online=%d awake_on_chg=%d low_pwr_batt=%d dim_after_s=%d",
                  (int)net_always_online_, (int)net_awake_on_chg_, (int)net_low_pwr_batt_,
                  net_dim_after_s_);
+    }
+
+    // 恢复上次手动设置/保存的时间（无 RTC；联网对时后会被服务器时间覆盖校正）
+    {
+        Settings time_settings("time", false);
+        std::string epoch_str = time_settings.GetString("epoch", "");
+        if (!epoch_str.empty()) {
+            long long saved_epoch = atoll(epoch_str.c_str());
+            if (saved_epoch > 1700000000LL && saved_epoch < 4102444800LL) {
+                time_t now = time(nullptr);
+                if ((long long)now < saved_epoch) {
+                    struct timeval tv = {};
+                    tv.tv_sec = (time_t)saved_epoch;
+                    settimeofday(&tv, nullptr);
+                    ESP_LOGI(TAG, "restored saved time: %lld", saved_epoch);
+                }
+            }
+        }
     }
 
     // Setup the display

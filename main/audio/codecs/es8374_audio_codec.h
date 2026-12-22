@@ -33,7 +33,7 @@ public:
         gpio_num_t pa_pin, uint8_t es8374_addr, bool use_mclk = true);
     virtual ~Es8374AudioCodec();
 
-    virtual void SetOutputVolume(int volume) override;
+    virtual void SetOutputVolume(int volume, bool save = true) override;
     virtual void EnableInput(bool enable) override;
     virtual void EnableOutput(bool enable) override;
 };

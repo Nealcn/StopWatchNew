@@ -29,20 +29,23 @@ bool AudioCodec::InputData(std::vector<int16_t>& data) {
 void AudioCodec::Start() {
     Settings settings("audio", false);
     output_volume_ = settings.GetInt("output_volume", output_volume_);
-    if (output_volume_ <= 0) {
-        ESP_LOGW(TAG, "Output volume value (%d) is too small, setting to default (10)", output_volume_);
+    if (output_volume_ < 0) {
+        ESP_LOGW(TAG, "Output volume value (%d) is invalid, setting to default (10)", output_volume_);
         output_volume_ = 10;
     }
 
-    ESP_LOGI(TAG, "Audio codec started");
+    ESP_LOGI(TAG, "Audio codec started (volume=%d)", output_volume_);
 }
 
-void AudioCodec::SetOutputVolume(int volume) {
+void AudioCodec::SetOutputVolume(int volume, bool save) {
     output_volume_ = volume;
     ESP_LOGI(TAG, "Set output volume to %d", output_volume_);
-    
-    Settings settings("audio", true);
-    settings.SetInt("output_volume", output_volume_);
+
+    // 设置页拖动预览传 save=false（仅生效不写 NVS），按 OK 保存时传 true
+    if (save) {
+        Settings settings("audio", true);
+        settings.SetInt("output_volume", output_volume_);
+    }
 }
 
 void AudioCodec::SetInputGain(float gain) {

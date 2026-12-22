@@ -1,4 +1,5 @@
 """悬浮球色系主题定义（供悬浮球绘制与设置页共用）"""
+import colorsys
 from collections import OrderedDict
 
 DEFAULT_THEME = "ice_blue"
@@ -31,6 +32,18 @@ OFFLINE_COLORS = {
 
 def offline_rgba(key):
     return OFFLINE_COLORS[normalize_theme_key(key)]
+
+
+def success_rgba(key):
+    """成功态（已复制/已粘贴）配色：由主题色提高饱和度/亮度派生，随色系变化，
+    比就绪态更醒目但不再固定为绿色"""
+    r, g, b, _ = theme_rgba(key)
+    h, s, v = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
+    s2 = min(0.65, max(0.45, s * 1.75))
+    v2 = min(1.0, v + 0.02)
+    r2, g2, b2 = colorsys.hsv_to_rgb(h, s2, v2)
+    return (int(round(r2 * 255)), int(round(g2 * 255)),
+            int(round(b2 * 255)), 160)
 
 
 def theme_name(key) -> str:

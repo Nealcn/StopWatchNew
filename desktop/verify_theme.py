@@ -125,6 +125,35 @@ def case_offline_palette():
           themes.offline_rgba("nope") == expected["ice_blue"])
 
 
+def case_success_palette():
+    print("\n[用例] 主题派生成功色表")
+    expected = {
+        "ice_blue": (98, 205, 250, 160),
+        "mint": (101, 235, 181, 160),
+        "sakura": (255, 140, 182, 160),
+        "amber": (255, 180, 89, 160),
+    }
+    check("四种主题都有派生成功色且值符合设计",
+          {k: themes.success_rgba(k) for k in themes.BALL_THEMES} == expected,
+          f"{ {k: themes.success_rgba(k) for k in themes.BALL_THEMES} }")
+    check("四种成功色互不相同",
+          len({themes.success_rgba(k) for k in themes.BALL_THEMES}) == 4)
+    for k in themes.BALL_THEMES:
+        suc = themes.success_rgba(k)
+        ready = themes.theme_rgba(k)
+        off = themes.offline_rgba(k)
+        chroma_suc = max(suc[:3]) - min(suc[:3])
+        chroma_ready = max(ready[:3]) - min(ready[:3])
+        chroma_off = max(off[:3]) - min(off[:3])
+        check(f"{k} 成功色由主题色高饱和派生（区别于就绪/离线且更醒目不偏绿）",
+              suc[:3] != ready[:3] and suc[:3] != off[:3]
+              and chroma_suc > chroma_ready > chroma_off
+              and suc[3] == 160,
+              f"suc={suc} ready={ready} off={off} chroma={chroma_suc}/{chroma_ready}/{chroma_off}")
+    check("未知主题成功色回退冰蓝",
+          themes.success_rgba("nope") == expected["ice_blue"])
+
+
 def case_theme_apply():
     print("\n[用例] 主题应用：圆球/窄条/按钮 + 状态语义色 + 雾面离线色与慢呼吸")
     scr = app.primaryScreen().availableGeometry()
@@ -207,15 +236,21 @@ def case_theme_apply():
               and b._pulse_kind == "thinking",
               f"active={b._pulse.isActive()} ms={b._pulse.interval()} kind={b._pulse_kind}")
 
-    # 成功：绿 + 停止脉冲（“已复制（已润色）”不能被当成思考中）
-    b._on_status("已复制（已润色）")
-    check("已复制（已润色）显示成功绿",
-          b._main._color.getRgb() == (50, 200, 120, 160),
-          f"{b._main._color.getRgb()}")
+    # 成功：主题派生高饱和成功色 + 停止脉冲（“已复制（已润色）”不能被当成思考中）
+    for key in ("ice_blue", "mint", "sakura", "amber"):
+        b.set_theme(key)
+        b._on_status("已复制（已润色）")
+        check(f"{key} 已复制（已润色）显示该色系成功色",
+              b._main._color.getRgb() == themes.success_rgba(key),
+              f"{b._main._color.getRgb()} vs {themes.success_rgba(key)}")
     check("成功状态停止脉冲", not b._pulse.isActive() and b._pulse_kind is None)
+    b.set_theme("mint")
     b._on_status("已粘贴")
-    check("已粘贴状态保持绿色",
-          b._main._color.getRgb() == (50, 200, 120, 160))
+    check("已粘贴状态保持当前色系成功色",
+          b._main._color.getRgb() == themes.success_rgba("mint"),
+          f"{b._main._color.getRgb()}")
+    check("成功色与就绪主题色可区分",
+          b._main._color.getRgb() != themes.theme_rgba("mint"))
 
     # 错误：红（静态）
     for st in ("错误: 超时", "ASR 会话失败", "复制失败", "连接失败"):
@@ -458,6 +493,7 @@ def main():
     try:
         case_themes_and_config()
         case_offline_palette()
+        case_success_palette()
         case_theme_apply()
         case_manual_llm_thinking()
         case_ball_eyes()

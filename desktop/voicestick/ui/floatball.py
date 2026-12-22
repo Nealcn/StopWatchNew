@@ -14,7 +14,8 @@ import ctypes.wintypes
 import ctypes
 
 from ..themes import (
-    DEFAULT_THEME, normalize_theme_key, offline_rgba, panel_colors, theme_rgba,
+    DEFAULT_THEME, normalize_theme_key, offline_rgba, panel_colors, success_rgba,
+    theme_rgba,
 )
 
 logger = logging.getLogger(__name__)
@@ -99,8 +100,8 @@ BLINK_MAX_MS = 5600       # 两次眨眼最大间隔
 BREATH_PERIOD_MS = 4000.0  # 一次完整长短/胀缩周期（约 15 次/分钟）
 BREATH_TICK_MS = 40        # 25fps：4s 慢变化足够顺滑，比 60fps 省 37% 刷新
 BREATH_RAMP_MS = 280.0     # 启停渐入渐出时长，避免形变突兀
-BREATH_STRIP_AMP = 0.10    # 窄条长度 80px ↔ 72~88px
-BREATH_BALL_AMP = 0.045    # 小球直径 44px ↔ 约 42~46px
+BREATH_STRIP_AMP = 0.18    # 窄条长度 80px ↔ 约 66~94px
+BREATH_BALL_AMP = 0.09     # 小球直径 44px ↔ 约 40~48px
 
 SPRING_K_POS = 260.0      # 位置弹簧刚度（ω0≈16.1）
 SPRING_C_POS = 26.0       # 位置阻尼（ζ≈0.81，60px 吸附过冲约 1.7px）
@@ -178,11 +179,10 @@ C_RECT_FILL = QColor(190, 225, 245, 30)
 C_RECT_BORDER = QColor(150, 200, 230, 64)
 C_TOAST_BG = QColor(40, 40, 40, 165)
 
-# 语义状态色（圆球/窄条主体色）：录音珊瑚橙、思考紫、错误红、成功绿；离线色随主题雾面色
+# 语义状态色（圆球/窄条主体色）：录音珊瑚橙、思考紫、错误红；成功色随主题派生、离线色随主题雾面色
 STATUS_COLOR_RECORDING = QColor(255, 120, 70, 160)
 STATUS_COLOR_THINKING = QColor(155, 123, 255, 160)
 STATUS_COLOR_ERROR = QColor(255, 77, 79, 160)
-STATUS_COLOR_SUCCESS = QColor(50, 200, 120, 160)
 PULSE_COLOR_RECORDING = QColor(255, 120, 70)
 PULSE_COLOR_THINKING = QColor(155, 123, 255)
 PULSE_MS_RECORDING = 500
@@ -589,14 +589,15 @@ class FloatingBallWindow(QWidget):
         return "ready"
 
     def _kind_color(self, kind):
-        """语义状态对应的主体色；offline 跟随当前主题的雾面离线色"""
+        """语义状态对应的主体色；success 跟随当前主题派生的成功色，offline 跟随主题雾面离线色"""
         if kind == "offline":
             return QColor(*offline_rgba(self._theme_key))
+        if kind == "success":
+            return QColor(*success_rgba(self._theme_key))
         colors = {
             "recording": STATUS_COLOR_RECORDING,
             "thinking": STATUS_COLOR_THINKING,
             "error": STATUS_COLOR_ERROR,
-            "success": STATUS_COLOR_SUCCESS,
         }
         c = colors.get(kind)
         return QColor(c) if c is not None else None
@@ -2316,7 +2317,7 @@ class _Ball(QWidget):
                 sx *= 1.0 - 0.03 * m
         cx = w / 2.0 + dx
         cy = h / 2.0 + dy
-        # 待机呼吸：半径轻缩放（±4.5%），圆心与双眼保持不动
+        # 待机呼吸：半径缩放（±9%），圆心与双眼保持不动
         breath_scale = 1.0 + BREATH_BALL_AMP * self._breath
         # 限制在控件范围内（拖拽形变 + 磁吸叠加时也不被裁切）
         rx = max(1.0, min(BALL_R * sx * breath_scale, w / 2.0 - abs(dx)))

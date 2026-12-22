@@ -48,6 +48,42 @@ class BleClient:
     def device_name(self) -> str:
         return self._device_name
 
+    @staticmethod
+    def _device_to_dict(d, adv=None) -> dict:
+        """把 bleak 的 BLEDevice/AdvertisementData 转成统一 dict（附带 device 对象，
+        后续 connect(device=...) 可直接复用，避免 WinRT 再扫一次）。"""
+        name = getattr(d, 'name', None) or ''
+        if not name and adv is not None:
+            name = getattr(adv, 'local_name', None) or ''
+        rssi = getattr(adv, 'rssi', None) if adv is not None else None
+        if rssi is None:
+            rssi = getattr(d, 'rssi', 0) or 0
+        details = getattr(d, 'details', None) or {}
+        manufacturer_data = {}
+        if hasattr(d, 'manufacturer_data') and d.manufacturer_data:
+            for mid, mdata in d.manufacturer_data.items():
+                manufacturer_data[str(mid)] = mdata.hex()
+        service_uuids = []
+        if adv is not None:
+            service_uuids = list(getattr(adv, 'service_uuids', None) or [])
+        if not service_uuids and hasattr(d, 'service_uuids') and d.service_uuids:
+            service_uuids = list(d.service_uuids)
+        tx_power = getattr(adv, 'tx_power', None) if adv is not None else None
+        if tx_power is None and isinstance(details, dict):
+            tx_power = details.get('tx_power')
+        platform_data = details.get('platform_data', {}) if isinstance(details, dict) else {}
+        if not manufacturer_data and isinstance(platform_data, dict):
+            manufacturer_data = platform_data.get('ManufacturerData', {}) or {}
+        return {
+            "address": d.address,
+            "name": name,
+            "rssi": rssi,
+            "manufacturer_data": manufacturer_data,
+            "service_uuids": service_uuids,
+            "tx_power": tx_power,
+            "device": d,
+        }
+
     async def scan(self, timeout: float = 5.0) -> list[dict]:
         """扫描 BLE 设备，返回全部结果（配对对话框自行过滤）"""
         devices = []
@@ -60,36 +96,54 @@ class BleClient:
         if isinstance(discovered, dict):
             discovered = discovered.values()
         for d in discovered:
-            name = d.name or ""
-            rssi = getattr(d, 'rssi', 0) or 0
-            details = getattr(d, 'details', None) or {}
-            # 捕获广播数据详情
-            manufacturer_data = {}
-            if hasattr(d, 'manufacturer_data') and d.manufacturer_data:
-                for mid, mdata in d.manufacturer_data.items():
-                    manufacturer_data[str(mid)] = mdata.hex()
-            service_uuids = list(d.service_uuids) if hasattr(d, 'service_uuids') and d.service_uuids else []
-            tx_power = details.get('tx_power') if isinstance(details, dict) else None
-            # bleak 0.20+ 用 platform_data (Windows) 或 adv (Linux)
-            platform_data = details.get('platform_data', {}) if isinstance(details, dict) else {}
-            if not manufacturer_data and isinstance(platform_data, dict):
-                manufacturer_data = platform_data.get('ManufacturerData', {}) or {}
+            info = self._device_to_dict(d)
             logger.debug("BLE扫描到: %s (%s) RSSI=%d adv=%s",
-                         name, d.address, rssi, manufacturer_data)
-            devices.append({
-                "address": d.address,
-                "name": name,
-                "rssi": rssi,
-                "manufacturer_data": manufacturer_data,
-                "service_uuids": service_uuids,
-                "tx_power": tx_power,
-            })
+                         info["name"], info["address"], info["rssi"], info["manufacturer_data"])
+            devices.append(info)
         logger.debug("BLE扫描完成: 发现 %d 个设备", len(devices))
         return devices
 
-    async def connect(self, address: str, name: str = "", timeout: float = 15.0):
-        """连接 BLE 设备。timeout: 配对/手动连接用默认 15s;自动重连传 8s,
-        避免设备正在重启时直连挂满 15 秒才进扫描回退。"""
+    async def scan_until(self, match_fn, timeout: Optional[float] = None) -> Optional[dict]:
+        """事件驱动扫描：检测到 match_fn(info) 为真的设备立即返回（不等固定扫描窗口）。
+
+        timeout=None 表示持续扫描直到匹配或被取消。
+        """
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+
+        def _on_detect(device, adv):
+            if fut.done():
+                return
+            try:
+                info = self._device_to_dict(device, adv)
+                if match_fn(info):
+                    fut.set_result(info)
+            except Exception:
+                pass
+
+        scanner = BleakScanner(detection_callback=_on_detect)
+        await scanner.start()
+        try:
+            if timeout is None:
+                info = await fut
+            else:
+                try:
+                    info = await asyncio.wait_for(fut, timeout)
+                except asyncio.TimeoutError:
+                    info = None
+        finally:
+            try:
+                await scanner.stop()
+            except Exception:
+                pass
+        return info
+
+    async def connect(self, address: str, name: str = "", timeout: float = 15.0, device=None):
+        """连接 BLE 设备。
+
+        timeout: 连接/查找超时；device: 扫描得到的 BLEDevice（可选），
+        传了就不再按地址重扫（WinRT 下 BleakClient(address) 会先 find_device_by_address）。
+        """
         if self.is_connected:
             logger.info("BLE 已连接，跳过重复连接: %s", self._device_name)
             return
@@ -117,7 +171,8 @@ class BleClient:
                 if self.on_disconnected:
                     self.on_disconnected()
 
-            self._client = BleakClient(address, disconnected_callback=_disconnect_callback)
+            target = device if device is not None else address
+            self._client = BleakClient(target, disconnected_callback=_disconnect_callback)
 
             try:
                 await self._client.connect(timeout=timeout)

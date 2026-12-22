@@ -103,8 +103,8 @@ def case_constants():
     check("刷新 25fps（40ms，低于 60fps 弹簧动画帧率）",
           BREATH_TICK_MS == 40)
     check("启停渐入渐出 280ms", BREATH_RAMP_MS == 280.0)
-    check("参数符合设计：窄条 ±10% / 小球 ±4.5%",
-          BREATH_STRIP_AMP == 0.10 and BREATH_BALL_AMP == 0.045)
+    check("参数符合设计：窄条 ±18% / 小球 ±9%",
+          BREATH_STRIP_AMP == 0.18 and BREATH_BALL_AMP == 0.09)
     check("窄条最长仍在 96px 停靠窗口内",
           DOCK_STRIP_H * (1 + BREATH_STRIP_AMP) <= fb.DOCK_WIN_H,
           f"max_len={DOCK_STRIP_H * (1 + BREATH_STRIP_AMP)}")
@@ -155,8 +155,8 @@ def case_ball_breath():
     b._main.set_breath(-1.0)
     im_short = b._main.grab().toImage()
     w_short, l2, r2 = ball_extent(im_short)
-    check("小球呼吸直径变化约 ±2px（含描边/抗锯齿：中≈46、长≈48、短≈44）",
-          1 <= w_long - w_mid <= 3 and 1 <= w_mid - w_short <= 3
+    check("小球呼吸直径变化约 ±4px（含描边/抗锯齿：中≈46、长≈50、短≈42）",
+          2 <= w_long - w_mid <= 5 and 2 <= w_mid - w_short <= 5
           and 45 <= w_mid <= 47,
           f"long={w_long} mid={w_mid} short={w_short}")
     check("呼吸只改大小不改圆心（左右边界围绕中心对称变化）",
@@ -250,8 +250,8 @@ def case_strip_breath():
     e_mid, a0, c0 = strip_vertical_extent(b._main.grab().toImage(), x_probe)
     b._main.set_breath(-1.0)
     e_short, a2, c2 = strip_vertical_extent(b._main.grab().toImage(), x_probe)
-    check("竖条长度：基准约 80px，最长约 88px，最短约 72px",
-          78 <= e_mid <= 82 and 86 <= e_long <= 90 and 70 <= e_short <= 74,
+    check("竖条长度：基准约 80px，最长约 94px，最短约 66px",
+          78 <= e_mid <= 82 and 91 <= e_long <= 96 and 63 <= e_short <= 69,
           f"long={e_long} mid={e_mid} short={e_short}")
     check("竖条呼吸围绕停靠锚点中心伸缩（不偏移）",
           (a1 + c1) == (a0 + c0) == (a2 + c2) and e_long > e_mid > e_short,
@@ -278,8 +278,8 @@ def case_strip_breath():
     he_long, ha1, hc1 = strip_horizontal_extent(b._main.grab().toImage(), y_probe)
     b._main.set_breath(-1.0)
     he_short, ha2, hc2 = strip_horizontal_extent(b._main.grab().toImage(), y_probe)
-    check("横条长度同样沿边伸缩（约 88 ↔ 72）且中心不动",
-          86 <= he_long <= 90 and 70 <= he_short <= 74
+    check("横条长度同样沿边伸缩（约 94 ↔ 66）且中心不动",
+          91 <= he_long <= 96 and 63 <= he_short <= 69
           and (ha1 + hc1) == (ha2 + hc2),
           f"long={he_long} short={he_short} centers={(ha1 + hc1, ha2 + hc2)}")
     check("横条最长仍在 96px 窗口内，未越界",
