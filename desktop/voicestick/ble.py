@@ -27,6 +27,7 @@ class BleClient:
         self._control_char = None
         self._connect_lock = asyncio.Lock()  # 防并发连接
         self._connect_cancel_event = asyncio.Event()  # 连接取消事件
+        self._connected_notified = False  # 已对当前连接触发过 on_connected
 
         # 回调
         self.on_audio_frame: Optional[Callable[[AudioFrame], None]] = None
@@ -106,6 +107,12 @@ class BleClient:
             self._device_id = device_id
 
             def _disconnect_callback(client):
+                # 旧连接/未就绪连接（连接失败清理、显式 disconnect）的迟到回调
+                # 不能把已经重连成功的新连接误判为断开
+                if client is not self._client or not self._connected_notified:
+                    logger.debug("忽略过期或未就绪连接的断开回调: %s", self._device_name)
+                    return
+                self._connected_notified = False
                 logger.info("BLE 断开连接: %s", self._device_name)
                 if self.on_disconnected:
                     self.on_disconnected()
@@ -178,6 +185,7 @@ class BleClient:
                 return
 
             logger.info("BLE 服务就绪: %s", self._device_name)
+            self._connected_notified = True
             if self.on_connected:
                 self.on_connected(self._device_name)
 
@@ -186,16 +194,20 @@ class BleClient:
         self._audio_char = None
         self._state_char = None
         self._control_char = None
+        self._connected_notified = False
         self._client = None
 
     async def disconnect(self):
-        if self._client:
+        # 先摘掉当前引用，再断开底层 client：
+        # 主动断开的回调会被 stale 检查忽略，不应触发“掉线重连”流程
+        client = self._client
+        await self._cleanup_client()
+        if client:
             try:
-                if self._client.is_connected:
-                    await self._client.disconnect()
+                if client.is_connected:
+                    await client.disconnect()
             except Exception:
                 pass
-        await self._cleanup_client()
 
     async def send_control(self, data: bytes):
         """发送控制命令 (write without response)"""

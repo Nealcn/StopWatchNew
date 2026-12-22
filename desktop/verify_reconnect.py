@@ -1,0 +1,400 @@
+#!/usr/bin/env python3
+"""BLE 重连稳定性自检
+
+覆盖：
+- 断线自动重连遇到扫描异常（WinRT OSError: 找不到元素）后继续重试，不退出任务
+- 单轮连接抛异常不会终止自动重连
+- _scan_and_connect 内部多次尝试：扫描异常/连接失败后继续下一次
+- 双击强制重连失败后会重新排上后台自动重连（replace_current）
+- 过期/未就绪连接的断开回调不会把新连接误判为断开
+
+用法：cd desktop && python verify_reconnect.py
+"""
+import asyncio
+import os
+import sys
+import types
+from types import SimpleNamespace
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+# ---- stub bleak（避免依赖本机 WinRT 蓝牙栈）----
+_bleak = types.ModuleType("bleak")
+_bleak.__path__ = []
+_bleak.BleakClient = object
+_bleak.BleakScanner = object
+sys.modules.setdefault("bleak", _bleak)
+for _name in ("bleak.backends", "bleak.backends.device", "bleak.exc"):
+    _mod = types.ModuleType(_name)
+    _mod.__path__ = []
+    sys.modules.setdefault(_name, _mod)
+sys.modules["bleak.backends.device"].BLEDevice = object
+sys.modules["bleak.exc"].BleakError = Exception
+
+from voicestick import app as app_mod  # noqa: E402
+from voicestick.app import VoiceStickApp  # noqa: E402
+from voicestick import ble as ble_mod  # noqa: E402
+from voicestick.ble import BleClient  # noqa: E402
+from voicestick.protocol import (  # noqa: E402
+    SERVICE_UUID, AUDIO_TX_UUID, STATE_TX_UUID, CONTROL_RX_UUID,
+)
+
+PASSED = []
+FAILED = []
+
+
+def check(name, cond, detail=""):
+    if cond:
+        PASSED.append(name)
+        print(f"  [PASS] {name}")
+    else:
+        FAILED.append((name, detail))
+        print(f"  [FAIL] {name}  {detail}")
+
+
+class _FastSleep:
+    """把 app.py 里的 asyncio.sleep 换成不等待，测试秒级退避"""
+
+    def __enter__(self):
+        self._orig = asyncio.sleep
+
+        async def _no_sleep(_delay, result=None):
+            return result
+
+        app_mod.asyncio.sleep = _no_sleep
+        return self
+
+    def __exit__(self, *exc):
+        app_mod.asyncio.sleep = self._orig
+        return False
+
+
+def make_app(ble, paired=None, last_addr="", last_name=""):
+    a = VoiceStickApp.__new__(VoiceStickApp)
+    a._ble = ble
+    a._switching_device = False
+    a._config = SimpleNamespace(
+        paired_device_ids=list(paired or []),
+        last_connected_address=last_addr,
+        last_connected_name=last_name,
+    )
+    return a
+
+
+class FakeBleScanFlaky:
+    """复现 crash.log：直连失败 → 第一次扫描抛 WinRT OSError → 下一轮扫描成功"""
+
+    def __init__(self):
+        self.is_connected = False
+        self._last_address = "AA:BB:CC:DD:EE:FF"
+        self._device_name = "VC-1234"
+        self.connect_calls = []
+        self.scan_calls = 0
+
+    async def connect(self, address, name="", timeout=15.0):
+        self.connect_calls.append((address, timeout))
+        if address == "11:22:33:44:55:66":
+            self.is_connected = True
+
+    async def scan(self, timeout=5.0):
+        self.scan_calls += 1
+        if self.scan_calls == 1:
+            raise OSError("[WinError -2147023728] 找不到元素。")
+        return [{"address": "11:22:33:44:55:66", "name": "VC-1234"}]
+
+
+class FakeBleConnectFlaky:
+    """直连第一轮抛异常，第二轮成功；没有配对设备所以不走扫描"""
+
+    def __init__(self):
+        self.is_connected = False
+        self._last_address = "AA:BB:CC:DD:EE:FF"
+        self._device_name = "VC-9999"
+        self.connect_calls = 0
+        self.scan_calls = 0
+
+    async def connect(self, address, name="", timeout=15.0):
+        self.connect_calls += 1
+        if self.connect_calls == 1:
+            raise RuntimeError("WinRT transient failure")
+        self.is_connected = True
+
+    async def scan(self, timeout=5.0):
+        self.scan_calls += 1
+        return []
+
+
+class FakeBleScanRetries:
+    """单次 _scan_and_connect(retries=3) 内前两次扫描异常，第三次成功"""
+
+    def __init__(self):
+        self.is_connected = False
+        self._last_address = ""
+        self._device_name = "VC-4321"
+        self.connect_calls = 0
+        self.scan_calls = 0
+
+    async def connect(self, address, name="", timeout=15.0):
+        self.connect_calls += 1
+        self.is_connected = True
+
+    async def scan(self, timeout=5.0):
+        self.scan_calls += 1
+        if self.scan_calls < 3:
+            raise OSError("[WinError -2147023728] 找不到元素。")
+        return [{"address": "66:55:44:33:22:11", "name": "VC-4321"}]
+
+
+class FakeBleNever:
+    def __init__(self):
+        self.is_connected = False
+        self._last_address = "AA:BB:CC:DD:EE:FF"
+        self._device_name = "VC-1234"
+        self.scan_calls = 0
+        self.connect_calls = 0
+
+    async def connect(self, address, name="", timeout=15.0):
+        self.connect_calls += 1
+
+    async def scan(self, timeout=5.0):
+        self.scan_calls += 1
+        raise OSError("[WinError -2147023728] 找不到元素。")
+
+
+def case_auto_reconnect_survives_scan_error():
+    print("\n[用例] 自动重连遇到扫描 OSError 后继续重试并最终连上")
+    ble = FakeBleScanFlaky()
+    app = make_app(ble, paired=["1234"],
+                   last_addr="AA:BB:CC:DD:EE:FF", last_name="VC-1234")
+    with _FastSleep():
+        asyncio.run(VoiceStickApp._auto_reconnect(app))
+    check("扫描异常后自动重连任务没有退出并最终连上", ble.is_connected,
+          f"connected={ble.is_connected} scans={ble.scan_calls}")
+    check("第一次扫描异常后进入下一轮并成功匹配配对设备",
+          ble.scan_calls == 2, f"scan_calls={ble.scan_calls}")
+    check("直连失败后通过扫描到的地址完成连接",
+          ("11:22:33:44:55:66", 15.0) in ble.connect_calls,
+          f"connect_calls={ble.connect_calls}")
+
+
+def case_auto_reconnect_survives_connect_error():
+    print("\n[用例] 直连抛异常不终止自动重连")
+    ble = FakeBleConnectFlaky()
+    app = make_app(ble, paired=[], last_addr="AA:BB:CC:DD:EE:FF",
+                   last_name="VC-9999")
+    with _FastSleep():
+        asyncio.run(VoiceStickApp._auto_reconnect(app))
+    check("首轮 connect 异常被吸收，下一轮连接成功",
+          ble.is_connected and ble.connect_calls == 2 and ble.scan_calls == 0,
+          f"connected={ble.is_connected} calls={ble.connect_calls} scans={ble.scan_calls}")
+
+
+def case_scan_and_connect_retries_inside():
+    print("\n[用例] _scan_and_connect 在单次调用内对扫描异常继续重试")
+    ble = FakeBleScanRetries()
+    app = make_app(ble, paired=["4321"])
+    with _FastSleep():
+        asyncio.run(VoiceStickApp._scan_and_connect(app, retries=3))
+    check("前两次扫描异常后第三次扫描并连接成功",
+          ble.is_connected and ble.scan_calls == 3 and ble.connect_calls == 1,
+          f"connected={ble.is_connected} scans={ble.scan_calls} conn={ble.connect_calls}")
+
+
+def case_force_reconnect_reschedules():
+    print("\n[用例] 双击强制重连失败后重新排上后台自动重连")
+    statuses = []
+    ble = FakeBleNever()
+    app = make_app(ble, paired=["1234"],
+                   last_addr="AA:BB:CC:DD:EE:FF", last_name="VC-1234")
+    app._coordinator = SimpleNamespace(on_status=statuses.append)
+    scheduled = []
+    app._schedule_reconnect = lambda replace_current=False: scheduled.append(
+        replace_current)
+    with _FastSleep():
+        asyncio.run(VoiceStickApp._force_reconnect_async(app))
+    check("强制重连扫描失败后给出“重连失败”状态",
+          statuses == ["重连失败"], f"statuses={statuses}")
+    check("强制重连失败后以 replace_current=True 重新排后台重连",
+          scheduled == [True], f"scheduled={scheduled}")
+
+    # 意外异常路径
+    statuses.clear()
+    scheduled.clear()
+    ble2 = FakeBleNever()
+
+    async def boom_scan(retries=2):
+        raise RuntimeError("unexpected")
+
+    app2 = make_app(ble2, paired=["1234"],
+                    last_addr="AA:BB:CC:DD:EE:FF", last_name="VC-1234")
+    app2._coordinator = SimpleNamespace(on_status=statuses.append)
+    app2._scan_and_connect = boom_scan
+    app2._schedule_reconnect = lambda replace_current=False: scheduled.append(
+        replace_current)
+    with _FastSleep():
+        asyncio.run(VoiceStickApp._force_reconnect_async(app2))
+    check("扫描/连接意外异常被捕获并转回后台自动重连",
+          statuses == ["重连失败"] and scheduled == [True],
+          f"statuses={statuses} scheduled={scheduled}")
+
+
+def case_schedule_reconnect_gating():
+    print("\n[用例] _schedule_reconnect 防并发与 replace_current 语义")
+    app = make_app(FakeBleNever(), paired=["1234"])
+    app._loop = object()
+
+    class DummyFuture:
+        def done(self):
+            return False
+
+    dummy = DummyFuture()
+    app._reconnect_task = dummy
+    created = []
+    sentinel = object()
+    orig_rct = app_mod.asyncio.run_coroutine_threadsafe
+
+    def fake_rct(coro, loop):
+        created.append(coro)
+        coro.close()  # 不实际运行，避免 coroutine never awaited 警告
+        return sentinel
+
+    app_mod.asyncio.run_coroutine_threadsafe = fake_rct
+    try:
+        VoiceStickApp._schedule_reconnect(app)
+        check("已有未完成重连任务时不重复启动",
+              created == [] and app._reconnect_task is dummy,
+              f"created={len(created)}")
+        VoiceStickApp._schedule_reconnect(app, replace_current=True)
+        check("replace_current=True 时允许替换未完成任务",
+              len(created) == 1 and app._reconnect_task is sentinel,
+              f"created={len(created)}")
+    finally:
+        app_mod.asyncio.run_coroutine_threadsafe = orig_rct
+
+
+# ---- BleClient 过期回调测试 ----
+
+class _FakeChar:
+    def __init__(self, uuid):
+        self.uuid = uuid
+
+
+class _FakeService:
+    def __init__(self, complete=True):
+        self.uuid = SERVICE_UUID
+        uuids = [AUDIO_TX_UUID, STATE_TX_UUID, CONTROL_RX_UUID]
+        if not complete:
+            uuids = uuids[:1]
+        self.characteristics = [_FakeChar(u) for u in uuids]
+
+
+class _FakeBleakClient:
+    instances = []
+    complete_services = True
+
+    def __init__(self, address, disconnected_callback=None):
+        self.address = address
+        self._cb = disconnected_callback
+        self.is_connected = False
+        self.notified = []
+        self.services = [_FakeService(self.complete_services)]
+        _FakeBleakClient.instances.append(self)
+
+    async def connect(self, timeout=15.0):
+        self.is_connected = True
+
+    async def disconnect(self):
+        self.is_connected = False
+        if self._cb:
+            self._cb(self)
+
+    async def start_notify(self, uuid, cb):
+        self.notified.append(uuid)
+
+
+def case_ble_stale_disconnect_callback():
+    print("\n[用例] BLE 断开回调只认当前已就绪连接")
+    orig = ble_mod.BleakClient
+    ble_mod.BleakClient = _FakeBleakClient
+    _FakeBleakClient.instances = []
+    _FakeBleakClient.complete_services = True
+    try:
+        ble = BleClient()
+        connected_events = []
+        disconnected_events = []
+        ble.on_connected = connected_events.append
+        ble.on_disconnected = lambda: disconnected_events.append(1)
+
+        async def scenario():
+            await ble.connect("AA:BB:CC:DD:EE:FF", "VC-1234")
+            old = ble._client
+            check("首次连接成功并通知 on_connected",
+                  ble.is_connected and len(connected_events) == 1)
+            # 模拟真实掉线
+            old.is_connected = False
+            old._cb(old)
+            check("当前已就绪连接掉线会触发一次 on_disconnected",
+                  len(disconnected_events) == 1)
+            # 重连建立新连接
+            await ble.connect("AA:BB:CC:DD:EE:FF", "VC-1234")
+            new = ble._client
+            check("重连成功建立新连接",
+                  new is not old and ble.is_connected and len(connected_events) == 2)
+            # 旧连接迟到的断开回调不能影响新连接
+            old._cb(old)
+            check("旧连接迟到回调被忽略，新连接保持连接且不触发断开事件",
+                  len(disconnected_events) == 1 and ble.is_connected)
+            # 当前新连接自身掉线仍正常通知
+            new.is_connected = False
+            new._cb(new)
+            check("新连接掉线仍正常触发 on_disconnected",
+                  len(disconnected_events) == 2)
+
+            # 主动 disconnect() 不应触发掉线重连事件
+            await ble.connect("AA:BB:CC:DD:EE:FF", "VC-1234")
+            before = len(disconnected_events)
+            await ble.disconnect()
+            check("主动断开不触发 on_disconnected，且状态为未连接",
+                  len(disconnected_events) == before and not ble.is_connected,
+                  f"disc={len(disconnected_events)} before={before} conn={ble.is_connected}")
+
+            # 连接后服务不完整 → 内部显式断开清理，也不应触发掉线事件
+            _FakeBleakClient.complete_services = False
+            ble2 = BleClient()
+            events2 = []
+            ble2.on_connected = lambda n: events2.append(("conn", n))
+            ble2.on_disconnected = lambda: events2.append(("disc", None))
+            await ble2.connect("AA:BB:CC:DD:EE:FF", "VC-5678")
+            check("服务发现不完整时不通知 on_connected、不触发 on_disconnected，连接已清理",
+                  not ble2.is_connected and events2 == []
+                  and ble2._connected_notified is False
+                  and ble2._client is None,
+                  f"events={events2} conn={ble2.is_connected} client={ble2._client}")
+            _FakeBleakClient.complete_services = True
+
+        asyncio.run(scenario())
+    finally:
+        ble_mod.BleakClient = orig
+        _FakeBleakClient.complete_services = True
+
+
+def main():
+    case_auto_reconnect_survives_scan_error()
+    case_auto_reconnect_survives_connect_error()
+    case_scan_and_connect_retries_inside()
+    case_force_reconnect_reschedules()
+    case_schedule_reconnect_gating()
+    case_ble_stale_disconnect_callback()
+
+    print(f"\n{'=' * 46}")
+    print(f"通过 {len(PASSED)} 项，失败 {len(FAILED)} 项")
+    if FAILED:
+        print("\n失败明细：")
+        for name, detail in FAILED:
+            print(f"  - {name}  {detail}")
+        sys.exit(1)
+    print("全部通过")
+
+
+if __name__ == "__main__":
+    main()

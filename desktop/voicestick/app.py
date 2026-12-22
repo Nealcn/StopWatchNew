@@ -161,7 +161,9 @@ class VoiceStickApp:
         await self._coordinator.start()
         if self._config.paired_device_ids:
             # 先直连上次的地址，不行再扫
-            asyncio.create_task(self._auto_reconnect())
+            # 记录到 _reconnect_task，避免启动重连与断线触发的重连并发跑两份
+            self._reconnect_task = asyncio.run_coroutine_threadsafe(
+                self._auto_reconnect(), self._loop)
 
     def shutdown(self):
         if self._loop:
@@ -448,7 +450,11 @@ class VoiceStickApp:
         """断连后持续自动重连：直连 → 扫描交替，退避 2s→5s→10s，
         直到连上或应用退出。设备崩溃重启/重启较慢时不再放弃。
         注意：此协程可能在外部被取消（_force_reconnect/_switch_device），
-        必须用 try/except CancelledError 保证退出干净。"""
+        必须用 try/except CancelledError 保证退出干净。
+
+        每轮连接/扫描异常（如 Windows 蓝牙栈偶发 OSError: 找不到元素）
+        只记录并继续下一轮，不能让整个重连任务退出 —— 否则小球会一直灰。
+        """
         delay = 2.0
         try:
             while not self._ble.is_connected:
@@ -458,24 +464,33 @@ class VoiceStickApp:
                 name = self._ble._device_name or self._config.last_connected_name
                 if not addr and not self._config.paired_device_ids:
                     return  # 没有可连的设备
-                if addr:
-                    await self._ble.connect(addr, name, timeout=8.0)
-                if self._ble.is_connected:
-                    return
-                if not self._switching_device and self._config.paired_device_ids:
-                    await self._scan_and_connect(retries=1)  # 每轮一次扫描
-                if self._ble.is_connected:
-                    return
+                try:
+                    if addr:
+                        await self._ble.connect(addr, name, timeout=8.0)
+                    if self._ble.is_connected:
+                        return
+                    if not self._switching_device and self._config.paired_device_ids:
+                        await self._scan_and_connect(retries=1)  # 每轮一次扫描
+                    if self._ble.is_connected:
+                        return
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.warning("自动重连本轮异常（将继续重试）: %s", e)
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 10.0)
         except asyncio.CancelledError:
             logger.debug("自动重连被取消")
             raise
 
-    def _schedule_reconnect(self):
-        """启动/复用自动重连任务（防止断连风暴产生多个并发循环）"""
+    def _schedule_reconnect(self, replace_current=False):
+        """启动/复用自动重连任务（防止断连风暴产生多个并发循环）
+
+        replace_current=True 用于在“当前任务自己结束前”安排下一轮
+        （例如强制重连失败后），否则会被未完成的 _reconnect_task 挡住。
+        """
         current = getattr(self, "_reconnect_task", None)
-        if current is not None and not current.done():
+        if (not replace_current) and current is not None and not current.done():
             return
         self._reconnect_task = asyncio.run_coroutine_threadsafe(
             self._auto_reconnect(), self._loop)
@@ -497,40 +512,64 @@ class VoiceStickApp:
                 return
             addr = self._ble._last_address or self._config.last_connected_address
             name = self._ble._device_name or self._config.last_connected_name
-            if addr:
-                await self._ble.connect(addr, name, timeout=8.0)
+            try:
+                if addr:
+                    await self._ble.connect(addr, name, timeout=8.0)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning("强制重连直连异常: %s", e)
             if not self._ble.is_connected and self._config.paired_device_ids:
                 await self._scan_and_connect(retries=2)
             if self._ble.is_connected:
                 self._coordinator.on_status("已连接")
             else:
                 self._coordinator.on_status("重连失败")
-                self._schedule_reconnect()
+                self._schedule_reconnect(replace_current=True)
         except asyncio.CancelledError:
             logger.debug("强制重连被取消")
             raise
+        except Exception as e:
+            logger.warning("强制重连异常（转回后台自动重连）: %s", e)
+            self._coordinator.on_status("重连失败")
+            self._schedule_reconnect(replace_current=True)
 
     async def _scan_and_connect(self, retries=3):
-        """扫描并连接第一个已配对设备（扫描不到自动重试）"""
+        """扫描并连接第一个已配对设备（扫描不到自动重试）
+
+        扫描/连接抛异常时只记录并继续后续重试，避免异常冒泡终止自动重连。
+        """
         if self._ble.is_connected:
             return
         paired = set(self._config.paired_device_ids)
-        try:
-            for attempt in range(retries):
-                if self._ble.is_connected:
-                    return
-                await asyncio.sleep(1)  # 每次尝试前等设备就绪(广播间隔已加快,1s 足够)
+        for attempt in range(retries):
+            if self._ble.is_connected:
+                return
+            await asyncio.sleep(1)  # 每次尝试前等设备就绪(广播间隔已加快,1s 足够)
+            try:
                 devices = await self._ble.scan(3.0 if attempt == 0 else 5.0)
-                for d in devices:
-                    name = d.get("name", "") or ""
-                    addr = d.get("address", "")
-                    dev_id = name[3:] if (name.startswith("VS-") or name.startswith("VC-")) else addr.replace(":", "")[-4:]
-                    if dev_id in paired:
+            except asyncio.CancelledError:
+                logger.debug("扫描连接被取消")
+                raise
+            except Exception as e:
+                logger.warning("BLE 扫描失败（第 %d/%d 次）: %s",
+                               attempt + 1, retries, e)
+                devices = []
+            for d in devices:
+                name = d.get("name", "") or ""
+                addr = d.get("address", "")
+                dev_id = name[3:] if (name.startswith("VS-") or name.startswith("VC-")) else addr.replace(":", "")[-4:]
+                if dev_id in paired:
+                    try:
                         await self._ble.connect(d["address"], name)
+                    except asyncio.CancelledError:
+                        logger.debug("扫描连接被取消")
+                        raise
+                    except Exception as e:
+                        logger.warning("BLE 连接异常: %s", e)
+                    if self._ble.is_connected:
                         return
-                if attempt < retries - 1:
-                    logger.info("扫描未匹配到设备，%.0f 秒后重试...", 3.0)
-                    await asyncio.sleep(3)
-        except asyncio.CancelledError:
-            logger.debug("扫描连接被取消")
-            raise
+                    break
+            if attempt < retries - 1:
+                logger.info("扫描未匹配到设备，%.0f 秒后重试...", 3.0)
+                await asyncio.sleep(3)
