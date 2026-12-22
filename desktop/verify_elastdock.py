@@ -36,6 +36,7 @@ from voicestick.ui.floatball import (
     FloatingBallWindow, _spring_step,
     SPRING_K_POS, SPRING_C_POS, SPRING_K_DEFORM, SPRING_C_DEFORM,
     JELLY_PICKUP_V, CARRY_VEL_MAX, SNAP_DIST,
+    EYE_W, EYE_H, EYE_GAP, EYE_GAP_HORIZONTAL,
     DOCK_WIN_W, DOCK_WIN_H, DOCK_STRIP_W, DOCK_STRIP_H,
     PEEL_DIST, CLICK, SHADOW_R,
 )
@@ -638,13 +639,13 @@ def case_text_anchor_right():
     check("展开布局为右侧", b._layout_key and b._layout_key[0] is True,
           f"key={b._layout_key}")
     check("停靠展开窗口贴屏幕右缘且完全在屏内",
-          b.x() + b.width() == R and b.width() == 322 and b.x() >= L,
+          b.x() + b.width() == R and b.width() == 324 and b.x() >= L,
           f"pos=({b.x()},{b.y()}) w={b.width()} R={R}")
     check("停靠展开态保持窄条形态（不变回圆球）",
           b._main.paint_mode == "strip",
           f"paint_mode={b._main.paint_mode}")
     bc = anchor_center_screen(b)
-    check("窄条贴屏幕右边缘", bc.x() == R - 5, f"strip_cx={bc.x()} expect={R - 5}")
+    check("窄条贴屏幕右边缘", bc.x() == R - int(DOCK_STRIP_W // 2), f"strip_cx={bc.x()} expect={R - int(DOCK_STRIP_W // 2)}")
     check("窄条纵向对齐停靠锚点", abs(bc.y() - dock_y) <= 1,
           f"strip_cy={bc.y()} dock_y={dock_y}")
     check("文字框完全在屏幕内", b.x() + b._edit.x() >= L and b.x() + b._edit.x() + b._edit.width() <= R,
@@ -688,13 +689,13 @@ def case_text_anchor_left():
     check("左侧展开布局为 left", b._layout_key and b._layout_key[0] is False,
           f"key={b._layout_key}")
     check("停靠展开窗口贴屏幕左缘且完全在屏内",
-          b.x() == L and b.width() == 322,
+          b.x() == L and b.width() == 324,
           f"x={b.x()} w={b.width()} L={L}")
     check("左停靠展开态保持窄条形态（不变回圆球）",
           b._main.paint_mode == "strip",
           f"paint_mode={b._main.paint_mode}")
     bc = anchor_center_screen(b)
-    check("窄条贴屏幕左边缘", bc.x() == L + 5, f"strip_cx={bc.x()} expect={L + 5}")
+    check("窄条贴屏幕左边缘", bc.x() == L + int(DOCK_STRIP_W // 2), f"strip_cx={bc.x()} expect={L + int(DOCK_STRIP_W // 2)}")
     check("窄条纵向对齐锚点", abs(bc.y() - dock_y) <= 1, f"{bc.y()} vs {dock_y}")
     b._on_clear()
     app.processEvents()
@@ -722,7 +723,7 @@ def case_left_anchor_relayout_and_drag():
     b._relayout()
     b._position_docked_text()
     app.processEvents()
-    check("左停靠展开强制重排后尺寸不变", b.width() == 322 and b.height() == 224,
+    check("左停靠展开强制重排后尺寸不变", b.width() == 324 and b.height() == 224,
           f"size=({b.width()},{b.height()})")
     check("左停靠展开强制重排后锚点不变且仍为窄条",
           anchor_center_screen(b) == bc0 and b._main.paint_mode == "strip",
@@ -991,7 +992,7 @@ def case_dock_top_bottom():
               b._hover_t > 0.9 and b.pos() == pos0 and b.size() == size0,
               f"hover_t={b._hover_t:.3f}")
         img = b._main.grab().toImage()
-        y_probe = 12 if edge == "top" else 11
+        y_probe = 14 if edge == "top" else 10
         check(f"{edge} 悬停后窄条向内变厚可见",
               img.pixelColor(win_w // 2, y_probe).alpha() > 0,
               f"alpha={img.pixelColor(win_w // 2, y_probe).alpha()}")
@@ -1077,7 +1078,7 @@ def case_dock_top_bottom():
               b3._layout_key and b3._layout_key[1] == (edge == "bottom"),
               f"key={b3._layout_key}")
         bc3 = QPoint(int(round(b3._visible_strip_center()[0])), int(round(b3._visible_strip_center()[1])))
-        exp_y = (T + 5) if edge == "top" else (B - 5)
+        exp_y = (T + DOCK_STRIP_W / 2.0) if edge == "top" else (B - DOCK_STRIP_W / 2.0)
         exp_x = b3.x() + 156
         check(f"{edge} 窄条中心贴边且水平对齐锚点",
               abs(bc3.x() - exp_x) <= 1 and abs(bc3.y() - exp_y) <= 1
@@ -1209,6 +1210,133 @@ def case_persist_no_disk_during_anim():
     close_ball(b)
 
 
+def case_strip_eyes():
+    print("\n[用例] 窄条双眼表情与眨眼")
+    scr = app.primaryScreen().availableGeometry()
+    # 自由圆球（未停靠）不启动眨眼
+    b0 = new_ball(scr.left() + 200, scr.top() + 200)
+    b0.set_connected(True)
+    check("自由圆球不启动眨眼定时器", not b0._blink_timer.isActive())
+    img_ball = b0._main.grab().toImage()
+    xs = []
+    for yy in range(56):
+        for xx in range(56):
+            c = img_ball.pixelColor(xx, yy)
+            # grab() 背景为 240 灰；球体是浅蓝色（绿色通道/蓝色通道明显不同）
+            if abs(c.red() - 240) > 10 or abs(c.blue() - 240) > 10:
+                xs.append(xx)
+    bw = (max(xs) - min(xs) + 1) if xs else 0
+    check("自由圆球放大后直径约 44px", 42 <= bw <= 48,
+          f"width={bw}")
+    close_ball(b0)
+
+    b = new_ball()
+    dock_right(b, scr)
+    check("准备：贴边窄条尺寸已放大（可见 12×80）",
+          b._docked and DOCK_STRIP_W == 12.0 and DOCK_STRIP_H == 80.0)
+    # 已连接：两只眼睛居中并排、睁眼
+    b.set_connected(True)
+    check("已连接窄条启动眨眼定时器", b._blink_timer.isActive())
+    b._blink_timer.stop()  # 测试期间固定睁眼，避免随机眨眼干扰取样
+    b._blink_active = False
+    b._main.set_blink(1.0)
+    app.processEvents()
+    im = b._main.grab().toImage()
+    rect = fb._strip_rect("right", DOCK_WIN_W, DOCK_WIN_H, 0.0, 0.0)
+    cx = rect[0] + rect[2] / 2.0
+    cy = rect[1] + rect[3] / 2.0
+    dx = EYE_GAP / 2.0 + EYE_W / 2.0
+    ex1, ex2 = int(round(cx - dx)), int(round(cx + dx))
+    ey = int(round(cy))
+    c1 = im.pixelColor(ex1, ey)
+    c2 = im.pixelColor(ex2, ey)
+    cmid = im.pixelColor(int(round(cx)), ey)
+    check("两只眼睛左右居中且呈深色",
+          c1.red() < 90 and c2.red() < 90 and c1.alpha() > 200 and c2.alpha() > 200,
+          f"left=({c1.red()},{c1.green()},{c1.blue()}) right=({c2.red()},{c2.green()},{c2.blue()})")
+    check("两眼之间为窄条本体颜色（不是绿点/不是居中单点）",
+          cmid.red() > 90 and cmid.green() > c1.green(),
+          f"mid=({cmid.red()},{cmid.green()},{cmid.blue()})")
+    # 断开连接：闭眼变淡
+    b.set_connected(False)
+    check("断开连接后停掉眨眼定时器", not b._blink_timer.isActive())
+    app.processEvents()
+    im_off = b._main.grab().toImage()
+    off1 = im_off.pixelColor(ex1, ey)
+    off2 = im_off.pixelColor(ex2, ey)
+    check("断开连接时闭眼变淡（颜色明显浅于睁眼）",
+          off1.red() > c1.red() + 20 and off2.red() > c2.red() + 20,
+          f"open_r={c1.red()},{c2.red()} closed_r={off1.red()},{off2.red()}")
+
+    # 眨眼：几帧内眼睛高度收窄再恢复
+    b.set_connected(True)
+    b._blink_timer.stop()
+    b._start_blink()
+    check("触发一次眨眼进入动画", b._blink_active and b._anim_timer.isActive())
+    mins = []
+    t_end = time.time() + 0.45
+    while time.time() < t_end:
+        app.processEvents()
+        mins.append(b._main._blink)
+        if not b._blink_active and len(mins) > 4:
+            break
+        time.sleep(0.004)
+    check("眨眼过程中眼睛收窄又恢复", min(mins) < 0.4 and b._main._blink == 1.0,
+          f"min={min(mins):.2f} final={b._main._blink:.2f}")
+    check("眨眼结束后恢复定时并停止动画定时器",
+          not b._blink_active and b._blink_timer.isActive() and not b._anim_timer.isActive(),
+          f"active={b._blink_active} blink_timer={b._blink_timer.isActive()} anim={b._anim_timer.isActive()}")
+
+    # 停靠展开态仍保持眨眼（窄条可见）
+    b._blink_timer.stop()
+    b._show("展开时也要眨眼")
+    app.processEvents()
+    check("停靠展开态保持窄条并继续眨眼调度",
+          b._main.paint_mode == "strip" and b._blink_timer.isActive())
+    # 点击窄条展开为圆球后停止眨眼
+    b._on_clear()
+    app.processEvents()
+    c = QPoint(int(round(b._visible_strip_center()[0])),
+               int(round(b._visible_strip_center()[1])))
+    press(b, c)
+    release(b, c)
+    wait_anim_done(b)
+    check("回到自由圆球后停止眨眼",
+          not b._docked and not b._blink_timer.isActive() and not b._blink_active,
+          f"docked={b._docked} timer={b._blink_timer.isActive()} active={b._blink_active}")
+    close_ball(b)
+
+    # 上下横条：眼睛间距比竖条更大
+    scr = app.primaryScreen().availableGeometry()
+    bh = new_ball()
+    dock_tb(bh, "top", scr)
+    bh.set_connected(True)
+    bh._blink_timer.stop()
+    bh._blink_active = False
+    bh._main.set_blink(1.0)
+    app.processEvents()
+    imh = bh._main.grab().toImage()
+    rh = fb._strip_rect("top", DOCK_WIN_W, DOCK_WIN_H, 0.0, 0.0) if False else fb._strip_rect("top", 96, 24, 0.0, 0.0)
+    hcx = rh[0] + rh[2] / 2.0
+    hcy = rh[1] + rh[3] / 2.0
+    hdx = EYE_GAP_HORIZONTAL / 2.0 + EYE_W / 2.0
+    hx1, hx2 = int(round(hcx - hdx)), int(round(hcx + hdx))
+    hy = int(round(hcy))
+    hc1 = imh.pixelColor(hx1, hy)
+    hc2 = imh.pixelColor(hx2, hy)
+    hmid = imh.pixelColor(int(round(hcx)), hy)
+    check("横条两眼间距增大且仍居中",
+          EYE_GAP_HORIZONTAL > EYE_GAP and hc1.red() < 90 and hc2.red() < 90
+          and hmid.red() > 90,
+          f"gap={EYE_GAP_HORIZONTAL} eye_r={hc1.red()},{hc2.red()} mid_r={hmid.red()}")
+    # 距中心 1.5px 处：旧间距（2.2）时落在眼睛内，新间距（4.0）时落在两眼之间空白
+    inner_l = imh.pixelColor(int(hcx - 1.5), hy).red()
+    inner_r = imh.pixelColor(int(hcx + 1.5), hy).red()
+    check("横条两眼之间空隙更大（中心附近不再是眼睛）",
+          inner_l > 90 and inner_r > 90, f"inner_r={inner_l},{inner_r}")
+    bh.close()
+
+
 def case_paint_modes():
     print("\n[用例] 三种绘制模式冒烟")
     scr = app.primaryScreen().availableGeometry()
@@ -1281,6 +1409,7 @@ def main():
         case_drag_from_docked_text_undocks()
         case_expanded_vertical_slide()
         case_persist_no_disk_during_anim()
+        case_strip_eyes()
         case_paint_modes()
     finally:
         for b in list(OPEN_WINDOWS):

@@ -1,6 +1,7 @@
 """悬浮球交互界面 — 主球 + 弹性拖拽 / 屏幕边缘磁吸 / 贴边窄条 + 居中文本编辑框"""
 import logging
 import math
+import random
 import threading
 import time
 from PyQt5.QtWidgets import QWidget, QLabel, QTextEdit, QApplication, QPushButton
@@ -59,7 +60,7 @@ def _rects_overlap(a, b):
                 a.bottom <= b.top or b.bottom <= a.top)
 
 
-BALL_R = 20           # 40px diameter
+BALL_R = 22           # 44px diameter（稍放大一点）
 TEXT_W = 280
 TEXT_H = 100
 GAP = 4               # vertical gap between elements
@@ -72,11 +73,20 @@ SNAP_DIST = 60.0          # 距左右屏幕边缘多少逻辑像素内松手会�
 MAGNET_PULL = 14.0        # 拖拽时磁吸最大提前量（px）
 DOCK_WIN_W = 24           # 停靠态窗口宽（含透明命中区）
 DOCK_WIN_H = 96           # 停靠态窗口高
-DOCK_STRIP_W = 10.0       # 可见窄条宽
-DOCK_STRIP_HOVER_W = 14.0 # 悬停时可见窄条宽
-DOCK_STRIP_H = 72.0       # 可见窄条高
+DOCK_STRIP_W = 12.0       # 可见窄条厚度（左/右为宽，上/下为高）
+DOCK_STRIP_HOVER_W = 16.0 # 悬停时可见窄条厚度
+DOCK_STRIP_H = 80.0       # 可见窄条长度（左/右为高，上/下为宽）
 PEEL_DIST = 20.0          # 从窄条拖离多少像素算剥离
 ANIM_MS = 16              # 动画帧间隔（~60fps），静止时定时器停止
+
+# 贴边窄条上的“两只眼睛”表情
+EYE_W = 3.2               # 单只眼睛宽（逻辑像素）
+EYE_H = 4.2               # 睁眼时眼睛高
+EYE_GAP = 2.2             # 左右竖条两眼间距（受 12px 宽度限制）
+EYE_GAP_HORIZONTAL = 4.0  # 上下横条两眼间距（长度空间充足，稍宽一点更顺眼）
+BLINK_MS = 180.0          # 一次眨眼时长
+BLINK_MIN_MS = 3200       # 两次眨眼最小间隔
+BLINK_MAX_MS = 5600       # 两次眨眼最大间隔
 
 SPRING_K_POS = 260.0      # 位置弹簧刚度（ω0≈16.1）
 SPRING_C_POS = 26.0       # 位置阻尼（ζ≈0.81，60px 吸附过冲约 1.7px）
@@ -313,6 +323,13 @@ class FloatingBallWindow(QWidget):
         self._def_vel = [0.0, 0.0, 0.0, 0.0]
         self._def_active = False
 
+        # 窄条眨眼动画（仅窄条可见时跑；静止期间只有低频单次定时器）
+        self._blink_timer = QTimer(self)
+        self._blink_timer.setSingleShot(True)
+        self._blink_timer.timeout.connect(self._start_blink)
+        self._blink_active = False
+        self._blink_start = 0.0
+
         self._saved_x = self._saved_y = -1
         self._pos_small()
         self._init_pos()
@@ -363,9 +380,10 @@ class FloatingBallWindow(QWidget):
             self._pos_small()
 
     def set_connected(self, connected: bool):
-        """Set BLE connection state (shows green dot on main ball)"""
+        """Set BLE connection state (main ball green dot / strip eyes open or closed)"""
         self._ble_connected = connected
         self._main.set_connected(connected)
+        self._sync_blink()
 
     def set_llm_callbacks(self, polish_cb=None, translate_cb=None):
         """Set async callbacks for polish and translate"""
@@ -503,6 +521,7 @@ class FloatingBallWindow(QWidget):
         self.setFixedSize(88, 88)
         self._main.move(SHADOW_R, SHADOW_R)
         self._sync_pos()
+        self._sync_blink()
 
     def _show(self, text):
         # 新结果到达时退出编辑态（丢弃未提交的编辑，用新文本覆盖）
@@ -694,13 +713,14 @@ class FloatingBallWindow(QWidget):
             for i, b in enumerate(btns):
                 b.move(btn_x + i * (bw + 4), by)
                 b.show()
+            self._sync_blink()
             return
 
         if anchored:
             # 停靠+文字展开（左/右边缘）：保持贴边竖条形态（不变回圆球），面板向屏幕内展开。
             # 窗口整体仍在屏内，窄条紧贴屏幕左/右边缘（避免跨屏触发混合 DPI 缩放）。
             # 右侧：窄条区 24px 贴右边；左侧：贴左边；文字宽 280，两侧留 16px 间隙。
-            w = m + TEXT_W + 16 + int(DOCK_STRIP_W)   # 16 + 280 + 16 + 10 = 322
+            w = m + TEXT_W + 16 + int(DOCK_STRIP_W)   # 16 + 280 + 16 + 12 = 324
             if right:
                 tx = m
                 strip_x = w - DOCK_WIN_W         # 298；可见窄条在其右侧 10px，贴屏幕右缘
@@ -727,10 +747,12 @@ class FloatingBallWindow(QWidget):
             for i, b in enumerate(btns):
                 b.move(btn_x + i * (bw + 4), by)
                 b.show()
+            self._sync_blink()
             return
 
         # 自由文字态小球回到 56x56 自由绘制控件
         self._main.use_free_widget()
+        self._sync_blink()
 
         if right:
             # 球在右
@@ -872,7 +894,7 @@ class FloatingBallWindow(QWidget):
             B = T + scr.height()
             if edge in ("left", "right"):
                 right = edge == "right"
-                w = 322
+                w = 324
                 h = 224
                 bottom = self._dock_y > T + scr.height() // 2
                 ball_off_y = (h - 48) if bottom else 48
@@ -960,6 +982,7 @@ class FloatingBallWindow(QWidget):
         else:
             self._dock_x = int(x) + win_w // 2
             self._dock_y = -1
+        self._sync_blink()
 
     def _clamp(self, emit=True):
         """把窗口夹回屏幕内。只有真的移动了才发 position_changed（避免每次 partial 写盘）"""
@@ -1126,6 +1149,17 @@ class FloatingBallWindow(QWidget):
                 active = True
             self._main.set_deform(*self._def_curr)
 
+        if self._blink_active:
+            elapsed = (time.perf_counter() - self._blink_start) * 1000.0
+            if elapsed >= BLINK_MS:
+                self._blink_active = False
+                self._main.set_blink(1.0)
+                self._schedule_blink()
+            else:
+                closed = math.sin(math.pi * elapsed / BLINK_MS)
+                self._main.set_blink(max(0.12, 1.0 - 0.95 * closed))
+                active = True
+
         if not active:
             self._anim_timer.stop()
 
@@ -1148,7 +1182,36 @@ class FloatingBallWindow(QWidget):
             self._def_vel = [0.0, 0.0, 0.0, 0.0]
             self._def_active = False
             self._main.set_deform(*self._def_curr)
+        if self._blink_active:
+            self._blink_active = False
+            self._main.set_blink(1.0)
+            self._schedule_blink()
         self._anim_timer.stop()
+
+    # ---- 窄条眨眼 ----
+
+    def _sync_blink(self):
+        """按当前形态/连接状态启停眨眼：仅“已连接 + 窄条可见”时运行"""
+        if self._main.paint_mode == "strip" and self._ble_connected:
+            if not self._blink_active and not self._blink_timer.isActive():
+                self._schedule_blink()
+        else:
+            self._blink_timer.stop()
+            if self._blink_active:
+                self._blink_active = False
+                self._main.set_blink(1.0)
+
+    def _schedule_blink(self):
+        if self._main.paint_mode != "strip" or not self._ble_connected:
+            return
+        self._blink_timer.start(random.randint(BLINK_MIN_MS, BLINK_MAX_MS))
+
+    def _start_blink(self):
+        if self._main.paint_mode != "strip" or not self._ble_connected:
+            return
+        self._blink_active = True
+        self._blink_start = time.perf_counter()
+        self._ensure_anim()
 
     def _finish_pos_spring(self):
         self._sp_active = False
@@ -1212,6 +1275,7 @@ class FloatingBallWindow(QWidget):
         self._sp_vel = [0.0, 0.0]
         self._reset_deform()
         self._main.use_blob_widget(int(w0), int(h0))
+        self._sync_blink()
         self.setMinimumSize(0, 0)
         self.setMaximumSize(16777215, 16777215)
         self._dock_anim = {
@@ -1255,6 +1319,7 @@ class FloatingBallWindow(QWidget):
         self._sp_vel = [0.0, 0.0]
         self._reset_deform()
         self._main.use_blob_widget(int(w0), int(h0))
+        self._sync_blink()
         self.setMinimumSize(0, 0)
         self.setMaximumSize(16777215, 16777215)
         self._dock_anim = {
@@ -1337,6 +1402,7 @@ class FloatingBallWindow(QWidget):
             self._pos_small()
             self.move(ex, ey)
             self._win_x, self._win_y = float(ex), float(ey)
+        self._sync_blink()
         if emit and a.get("emit", True):
             self.position_changed.emit()
 
@@ -1900,6 +1966,7 @@ class _Ball(QWidget):
         self._deform = (0.0, 0.0, 1.0, 1.0)
         self._magnet = 0.0
         self._magnet_edge = None
+        self._blink = 1.0
         self.setFixedSize(56, 56)  # BALL_R*2 + shadow margin
         self.setCursor(Qt.PointingHandCursor)
         self.setMouseTracking(True)
@@ -1923,6 +1990,7 @@ class _Ball(QWidget):
         self._deform = (0.0, 0.0, 1.0, 1.0)
         self._magnet = 0.0
         self._magnet_edge = None
+        self._blink = 1.0
         self.setFixedSize(win_w, win_h)
         self.move(0, 0)
         self.update()
@@ -1963,6 +2031,14 @@ class _Ball(QWidget):
 
     def set_strip_peel(self, s):
         self._peel = s
+        if self.paint_mode == "strip":
+            self.update()
+
+    def set_blink(self, openness):
+        openness = _clampf(openness, 0.12, 1.0)
+        if abs(openness - self._blink) < 0.005:
+            return
+        self._blink = openness
         if self.paint_mode == "strip":
             self.update()
 
@@ -2094,16 +2170,33 @@ class _Ball(QWidget):
         rect = QRectF(sx, sy, sw, sh)
         rad = min(sw, sh) / 2.0
         self._paint_rounded_body(p, rect, rad, base, border)
-        if self._connected:
-            s = min(4.5, min(sw, sh) * 0.48)
-            ccx, ccy = rect.center().x(), rect.center().y()
-            if edge in ("top", "bottom"):
-                ccx += sw * 0.24
-            else:
-                ccy += sh * 0.24
-            p.setBrush(QColor(0, 200, 0, 220))
-            p.setPen(Qt.NoPen)
-            p.drawEllipse(QRectF(ccx - s / 2.0, ccy - s / 2.0, s, s))
+        self._paint_strip_eyes(p, rect)
+
+    def _paint_strip_eyes(self, p, rect):
+        """窄条上的两只眼睛：居中并排；已连接睁眼（可眨眼），断开闭眼变淡。"""
+        cx, cy = rect.center().x(), rect.center().y()
+        connected = self._connected
+        p.setPen(Qt.NoPen)
+        if connected:
+            openness = _clampf(self._blink, 0.0, 1.0)
+            cur_h = max(1.1, EYE_H * openness)
+            eye_color = QColor(15, 36, 51, 230)
+            glint_color = QColor(255, 255, 255, 220)
+        else:
+            openness = 0.0
+            cur_h = 1.1
+            eye_color = QColor(15, 36, 51, 120)
+            glint_color = None
+        gap = EYE_GAP_HORIZONTAL if self._edge in ("top", "bottom") else EYE_GAP
+        for side in (-1.0, 1.0):
+            ex = cx + side * (gap / 2.0 + EYE_W / 2.0)
+            p.setBrush(eye_color)
+            p.drawEllipse(QRectF(ex - EYE_W / 2.0, cy - cur_h / 2.0, EYE_W, cur_h))
+            if glint_color is not None and openness > 0.6:
+                gs = 1.1
+                p.setBrush(glint_color)
+                p.drawEllipse(QRectF(ex - EYE_W * 0.24,
+                                     cy - cur_h * 0.26, gs, gs))
 
     def _paint_body_blob(self, p, base, border):
         x, y, w, h, r = self._blob
