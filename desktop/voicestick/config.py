@@ -26,6 +26,22 @@ DEFAULT_AUTO_POLISH_PROMPT = (
     "8. 专有名词、产品名、英文缩写按用户实际发音对应的写法保留，不要随意翻译或改写。"
 )
 
+# 历史版本的默认成稿提示词（3586614 版，缺少「不是对话助手/不回答/疑问句保持」等规则）。
+# 老配置如果保存的是这份默认值，加载时自动升级为当前默认；用户自定义提示词不动。
+LEGACY_AUTO_POLISH_PROMPTS = (
+    (
+        "你是语音转写的成稿助手。把用户口述的内容整理成可以直接发送的成稿。\n"
+        "规则：\n"
+        "1. 只保留用户最终想表达的内容，不要增删任何事实、名字、数字、日期。\n"
+        "2. 用户中途改口（说了又改）时，只保留最后一次改口后的版本，丢弃被放弃的版本。\n"
+        "3. 去掉口语填充词（呃、嗯、那个、就是说、然后呢）和无意义的重复。\n"
+        "4. 口述的清单、步骤、要点，整理成带编号或项目符号的列表。\n"
+        "5. 补全标点，理顺语序，但不改变原意，不添加原文没有的内容。\n"
+        "6. 只输出成稿正文，不要任何解释、前缀、引号或 markdown 代码块。\n"
+        "7. 专有名词、产品名、英文缩写按用户实际发音对应的写法保留，不要随意翻译或改写。"
+    ),
+)
+
 
 # 翻译语气预设 — 只是追加在固定翻译基础提示词之后的风格指令，
 # 不替换基础提示词（保留“只输出译文、不解释、不增删内容”等硬约束）。
@@ -115,7 +131,11 @@ class AppConfig:
             return cls()
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
+            cfg = cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
+            # 旧配置里若仍是历史默认提示词，升级到当前默认（保留用户自定义提示词）
+            if (cfg.auto_polish_prompt or "").strip() in LEGACY_AUTO_POLISH_PROMPTS:
+                cfg.auto_polish_prompt = DEFAULT_AUTO_POLISH_PROMPT
+            return cfg
         except Exception:
             return cls()
 

@@ -7,9 +7,13 @@
 Coordinator 的真实代码路径被执行 —— 否则测的是替身而不是实现。
 """
 import asyncio
+import json
 import os
+import shutil
 import sys
+import tempfile
 import types
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -602,6 +606,45 @@ async def case_thinking_statuses():
         coord_mod.ASR_FINAL_TIMEOUT = old_timeout
 
 
+def case_prompt_migration():
+    """旧版默认成稿提示词自动升级，自定义提示词保留。"""
+    from voicestick.config import (
+        AppConfig, DEFAULT_AUTO_POLISH_PROMPT, LEGACY_AUTO_POLISH_PROMPTS,
+    )
+    tmp = Path(tempfile.mkdtemp(prefix="vs_polish_migrate_"))
+    old_path = AppConfig.CONFIG_PATH
+    try:
+        p = tmp / "config.json"
+        AppConfig.CONFIG_PATH = p
+        p.write_text(json.dumps({
+            "auto_polish_prompt": LEGACY_AUTO_POLISH_PROMPTS[0],
+        }, ensure_ascii=False), encoding="utf-8")
+        cfg = AppConfig.load()
+        check("旧版默认成稿提示词加载时自动升级为当前默认",
+              cfg.auto_polish_prompt == DEFAULT_AUTO_POLISH_PROMPT,
+              f"prompt={cfg.auto_polish_prompt[:40]!r}")
+        p.write_text(json.dumps({
+            "auto_polish_prompt": "我的自定义成稿提示词",
+        }, ensure_ascii=False), encoding="utf-8")
+        cfg2 = AppConfig.load()
+        check("自定义成稿提示词不会被迁移覆盖",
+              cfg2.auto_polish_prompt == "我的自定义成稿提示词",
+              f"prompt={cfg2.auto_polish_prompt!r}")
+        p.write_text(json.dumps({
+            "auto_polish_prompt": DEFAULT_AUTO_POLISH_PROMPT,
+        }, ensure_ascii=False), encoding="utf-8")
+        cfg3 = AppConfig.load()
+        check("当前默认提示词加载后保持不变",
+              cfg3.auto_polish_prompt == DEFAULT_AUTO_POLISH_PROMPT)
+        check("当前默认提示词包含不回答问题/疑问句保持规则",
+              "不是「对话助手」" in DEFAULT_AUTO_POLISH_PROMPT
+              and "不要回答它" in DEFAULT_AUTO_POLISH_PROMPT
+              and "疑问句仍然是疑问句" in DEFAULT_AUTO_POLISH_PROMPT)
+    finally:
+        AppConfig.CONFIG_PATH = old_path
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 async def main():
     await case_success()
     await case_fallbacks()
@@ -614,6 +657,7 @@ async def main():
     await case_segments_isolation()
     await case_generic_response_segments()
     await case_thinking_statuses()
+    case_prompt_migration()
 
     print(f"\n{'=' * 46}")
     print(f"通过 {len(PASSED)} 项，失败 {len(FAILED)} 项")
