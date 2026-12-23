@@ -428,12 +428,25 @@ async def case_merged_polish():
     print("\n[用例] 手动成稿与自动成稿一致性")
     from voicestick.config import DEFAULT_AUTO_POLISH_PROMPT
 
-    # 1) 提示词契约：不得回答用户提出的问题
+    # 1) 提示词契约：不得回答用户提出的问题，且最小必要整理、不润色改写
     p = DEFAULT_AUTO_POLISH_PROMPT
     check("提示词-声明不是对话助手", "不是「对话助手」" in p or "不是对话助手" in p)
     check("提示词-要求不回答问题", "不要回答它" in p and "不要执行它" in p)
     check("提示词-问句保持问句", "疑问句仍然是疑问句" in p)
     check("提示词-不得补全想要的回复", "不要补全它想得到的回复" in p)
+    check("提示词-最小必要整理、不润色扩写总结",
+          "最小必要的整理" in p and "不要润色、扩写、总结或改写原意" in p,
+          f"prompt={p[:80]!r}")
+    check("提示词-尽量保留原话措辞语序",
+          "尽量沿用原文的措辞、语序和语气" in p
+          and "不要调整句子结构" in p and "不要压缩或概括" in p)
+    check("提示词-只去明显无意义语气词，拿不准保留原文",
+          "只去掉明显无意义的语气词" in p and "拿不准时保留原文" in p)
+    check("提示词-列表仅在明确口述清单时整理且沿用原话",
+          "只有用户明确在口述清单或步骤时" in p
+          and "不要为了排版重写句子" in p)
+    check("提示词-总原则宁可少改不可改变原意",
+          "宁可少改，不可改变原意" in p and "不确定是否该改时，保留原样" in p)
 
     # 2) 手动成稿入口复用 polish_final，且带上当前分句
     captured = patch_llm_http(lambda payload: FakeResp(content="后天提醒我。"))
@@ -616,13 +629,18 @@ def case_prompt_migration():
     try:
         p = tmp / "config.json"
         AppConfig.CONFIG_PATH = p
-        p.write_text(json.dumps({
-            "auto_polish_prompt": LEGACY_AUTO_POLISH_PROMPTS[0],
-        }, ensure_ascii=False), encoding="utf-8")
-        cfg = AppConfig.load()
-        check("旧版默认成稿提示词加载时自动升级为当前默认",
-              cfg.auto_polish_prompt == DEFAULT_AUTO_POLISH_PROMPT,
-              f"prompt={cfg.auto_polish_prompt[:40]!r}")
+        check("覆盖两版历史默认提示词", len(LEGACY_AUTO_POLISH_PROMPTS) == 2,
+              f"n={len(LEGACY_AUTO_POLISH_PROMPTS)}")
+        check("当前默认不在历史列表中",
+              DEFAULT_AUTO_POLISH_PROMPT.strip() not in LEGACY_AUTO_POLISH_PROMPTS)
+        for idx, legacy in enumerate(LEGACY_AUTO_POLISH_PROMPTS):
+            p.write_text(json.dumps({
+                "auto_polish_prompt": legacy,
+            }, ensure_ascii=False), encoding="utf-8")
+            cfg = AppConfig.load()
+            check(f"历史默认提示词 #{idx + 1} 加载时自动升级为当前默认",
+                  cfg.auto_polish_prompt == DEFAULT_AUTO_POLISH_PROMPT,
+                  f"prompt={cfg.auto_polish_prompt[:40]!r}")
         p.write_text(json.dumps({
             "auto_polish_prompt": "我的自定义成稿提示词",
         }, ensure_ascii=False), encoding="utf-8")
@@ -640,6 +658,26 @@ def case_prompt_migration():
               "不是「对话助手」" in DEFAULT_AUTO_POLISH_PROMPT
               and "不要回答它" in DEFAULT_AUTO_POLISH_PROMPT
               and "疑问句仍然是疑问句" in DEFAULT_AUTO_POLISH_PROMPT)
+        # 旧配置缺 show_polish_button 字段时默认显示成稿按钮
+        p.write_text(json.dumps({
+            "enable_auto_polish": False,
+            "auto_polish_prompt": "自定义",
+        }, ensure_ascii=False), encoding="utf-8")
+        cfg4 = AppConfig.load()
+        check("旧配置缺 show_polish_button 时默认显示成稿按钮",
+              cfg4.show_polish_button is True and cfg4.enable_auto_polish is False,
+              f"show={cfg4.show_polish_button} auto={cfg4.enable_auto_polish}")
+        c = AppConfig()
+        check("新增 show_polish_button 默认 True、与 enable_auto_polish 独立",
+              c.show_polish_button is True and c.enable_auto_polish is True)
+        app_src = open(os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "voicestick", "app.py"),
+            encoding="utf-8").read()
+        check("app 用独立 show_polish_button 控制成稿按钮显隐",
+              app_src.count("set_polish_enabled(self._config.show_polish_button)") == 2,
+              f"count={app_src.count('set_polish_enabled(self._config.show_polish_button)')}")
+        check("自动成稿仍由 enable_auto_polish 独立控制",
+              app_src.count("enabled=self._config.enable_auto_polish") >= 2)
     finally:
         AppConfig.CONFIG_PATH = old_path
         shutil.rmtree(tmp, ignore_errors=True)

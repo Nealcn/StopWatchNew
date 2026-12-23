@@ -463,7 +463,7 @@ class FloatingBallWindow(QWidget):
         self._clear_cb = cb
 
     def set_polish_enabled(self, enabled: bool):
-        """设置页「自动成稿」开关——关闭后不展示「成稿」按钮"""
+        """设置页「显示悬浮球成稿按钮」开关——关闭后不展示「成稿」按钮"""
         self._polish_enabled = enabled
         self._refresh_btns()
 

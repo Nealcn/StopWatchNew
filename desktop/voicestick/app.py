@@ -79,8 +79,8 @@ class VoiceStickApp:
             translate_cb=self._translate_text,
         )
         self._floatball.set_clear_callback(self._cancel_active_session)
-        # 「成稿」按钮与自动成稿共用同一个开关：关掉 LLM 成稿就一并隐藏按钮
-        self._floatball.set_polish_enabled(self._config.enable_auto_polish)
+        # 「成稿」按钮显隐由独立开关控制（与自动成稿互不影响）
+        self._floatball.set_polish_enabled(self._config.show_polish_button)
         self._floatball.set_translate_enabled(self._config.enable_translation)
 
         # 状态
@@ -325,8 +325,8 @@ class VoiceStickApp:
                 prompt=self._config.auto_polish_prompt,
                 timeout=self._config.auto_polish_timeout,
             )
-            # 按钮显隐：「成稿」与自动成稿共用同一个开关
-            self._floatball.set_polish_enabled(self._config.enable_auto_polish)
+            # 按钮显隐：由独立的「显示成稿按钮」开关控制
+            self._floatball.set_polish_enabled(self._config.show_polish_button)
             self._floatball.set_translate_enabled(self._config.enable_translation)
             # 色系热生效
             self._floatball.set_theme(self._config.floatball_theme)

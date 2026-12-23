@@ -346,6 +346,14 @@ def case_theme_apply():
     # 未知主题回退冰蓝
     b.set_theme("does-not-exist")
     check("未知主题回退冰蓝", b._main._color.getRgb() == themes.theme_rgba("ice_blue"))
+
+    # 成稿按钮显隐：独立开关，关闭后按钮不出现在可见列表
+    btn_polish = b._btn_by_label["成稿"]
+    check("默认显示成稿按钮", btn_polish in b._visible_btns())
+    b.set_polish_enabled(False)
+    check("关闭成稿按钮开关后按钮隐藏", btn_polish not in b._visible_btns())
+    b.set_polish_enabled(True)
+    check("重新打开后成稿按钮恢复显示", btn_polish in b._visible_btns())
     close_ball(b)
 
 
@@ -474,18 +482,28 @@ def case_settings_dialog():
               f"count={dlg._theme_combo.count()}")
         check("默认选中冰蓝",
               dlg._theme_combo.currentData() == "ice_blue")
+        check("成稿区默认同时勾选自动成稿与显示成稿按钮",
+              dlg._auto_polish_check.isChecked()
+              and dlg._polish_button_check.isChecked())
         idx = dlg._theme_combo.findData("sakura")
         dlg._theme_combo.setCurrentIndex(idx)
         app.processEvents()
         check("选择樱花粉时预览色块同步更新",
               dlg._theme_swatch._color.getRgb() == themes.theme_rgba("sakura"),
               f"{dlg._theme_swatch._color.getRgb()} vs {themes.theme_rgba('sakura')}")
+        dlg._polish_button_check.setChecked(False)
         dlg._save()
         app.processEvents()
         saved = json.loads(p.read_text(encoding="utf-8"))
         check("保存写入 floatball_theme=sakura",
               cfg.floatball_theme == "sakura" and saved.get("floatball_theme") == "sakura",
               f"cfg={cfg.floatball_theme!r} saved={saved.get('floatball_theme')!r}")
+        check("关闭成稿按钮开关独立保存，自动成稿仍保持开启",
+              cfg.enable_auto_polish is True and cfg.show_polish_button is False
+              and saved.get("enable_auto_polish") is True
+              and saved.get("show_polish_button") is False,
+              f"cfg=({cfg.enable_auto_polish},{cfg.show_polish_button}) saved="
+              f"({saved.get('enable_auto_polish')},{saved.get('show_polish_button')})")
         dlg.close()
         dlg.deleteLater()
 
