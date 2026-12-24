@@ -172,25 +172,33 @@ class BleClient:
                     self.on_disconnected()
 
             target = device if device is not None else address
-            self._client = BleakClient(target, disconnected_callback=_disconnect_callback)
+            client = BleakClient(target, disconnected_callback=_disconnect_callback)
+            self._client = client
+            self._connected_notified = False
+            self._audio_char = None
+            self._state_char = None
+            self._control_char = None
+
+            async def _abort():
+                """清理本次未完成/失败的连接：先摘引用再断开，避免触发掉线重连。"""
+                if self._client is client:
+                    self._audio_char = None
+                    self._state_char = None
+                    self._control_char = None
+                    self._connected_notified = False
+                    self._client = None
+                try:
+                    if client.is_connected:
+                        await client.disconnect()
+                except Exception:
+                    logger.debug("清理失败连接时断开异常: %s", exc_info=True)
 
             try:
-                await self._client.connect(timeout=timeout)
+                await client.connect(timeout=timeout)
                 logger.info("BLE 已连接: %s (%s)", self._device_name, address)
-            except asyncio.CancelledError:
-                logger.warning("BLE 连接被取消: %s (%s)", self._device_name, address)
-                await self._cleanup_client()
-                return
-            except Exception as e:
-                logger.error("BLE 连接失败: %s", e)
-                if self.on_error:
-                    self.on_error(f"连接失败: {e}")
-                await self._cleanup_client()
-                return
 
-            # 发现服务和特征
-            try:
-                for service in self._client.services:
+                # 发现服务和特征
+                for service in client.services:
                     if service.uuid.lower() == SERVICE_UUID:
                         for char in service.characteristics:
                             cu = char.uuid.lower()
@@ -200,43 +208,39 @@ class BleClient:
                                 self._state_char = char
                             elif cu == CONTROL_RX_UUID:
                                 self._control_char = char
-            except Exception as e:
-                logger.error("服务发现失败: %s", e)
-                if self.on_error:
-                    self.on_error(f"服务发现失败: {e}")
-                await self._client.disconnect()
-                await self._cleanup_client()
-                return
 
-            if not all([self._audio_char, self._state_char, self._control_char]):
-                missing = []
-                if not self._audio_char: missing.append("audio_tx")
-                if not self._state_char: missing.append("state_tx")
-                if not self._control_char: missing.append("control_rx")
-                err = f"缺少必要特征: {', '.join(missing)}"
-                logger.error(err)
-                if self.on_error:
-                    self.on_error(err)
-                await self._client.disconnect()
-                await self._cleanup_client()
-                return
+                if not all([self._audio_char, self._state_char, self._control_char]):
+                    missing = []
+                    if not self._audio_char: missing.append("audio_tx")
+                    if not self._state_char: missing.append("state_tx")
+                    if not self._control_char: missing.append("control_rx")
+                    err = f"缺少必要特征: {', '.join(missing)}"
+                    logger.error(err)
+                    if self.on_error:
+                        self.on_error(err)
+                    await _abort()
+                    return
 
-            # 订阅通知
-            try:
-                await self._client.start_notify(
+                # 订阅通知
+                await client.start_notify(
                     self._audio_char.uuid,
                     self._on_audio_notify
                 )
-                await self._client.start_notify(
+                await client.start_notify(
                     self._state_char.uuid,
                     self._on_state_notify
                 )
+            except asyncio.CancelledError:
+                # 取消可能发生在建链、发现服务或订阅通知任一阶段；
+                # 必须完整清理，否则会留下“已连接但未完成初始化”的僵尸连接。
+                logger.warning("BLE 连接被取消: %s (%s)", self._device_name, address)
+                await _abort()
+                raise
             except Exception as e:
-                logger.error("订阅通知失败: %s", e)
+                logger.error("BLE 连接失败: %s", e)
                 if self.on_error:
-                    self.on_error(f"订阅通知失败: {e}")
-                await self._client.disconnect()
-                await self._cleanup_client()
+                    self.on_error(f"连接失败: {e}")
+                await _abort()
                 return
 
             logger.info("BLE 服务就绪: %s", self._device_name)

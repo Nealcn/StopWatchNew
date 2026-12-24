@@ -170,23 +170,46 @@ class Coordinator:
 
     def _handle_button_down(self, event: StateEvent):
         """按下：开始录音 + 启动 ASR 流式会话"""
-        if event.button == "primary" and not self._recording:
+        if event.button != "primary":
+            return
+        if self._recording:
+            same_session = (
+                event.session_id is not None
+                and self._session_id is not None
+                and event.session_id == self._session_id
+            )
+            if same_session or event.session_id is None or self._session_id is None:
+                logger.warning("⚠️ button_down 忽略: _recording=%s", self._recording)
+                return
+            # 固件每次按键都会递增 session_id；收到新号的 button_down 说明
+            # 上一轮的 button_up/结束帧/取消通知丢失，桌面端还卡在 recording。
+            # 强制作废旧会话并开始新会话，避免后续按键全部被忽略。
+            logger.warning(
+                "⚠️ 收到新 session_id=%s，强制重置仍处于录音态的旧会话 %s",
+                event.session_id, self._session_id,
+            )
             self._session_gen += 1
-            gen = self._session_gen
+            self._recording = False
+            self._stream_finished = True
             self._clear_final_watchdog()
-            self._recording = True
-            self._stream_finished = False
-            self._rec_start = asyncio.get_event_loop().time()
-            self._session_id = event.session_id
-            self._set_status("录音中…")
-            q = asyncio.Queue()
-            self._audio_queue = q
-            self._session_queue = q
-            ready_ev = asyncio.Event()
-            self._session_ready = ready_ev
-            asyncio.create_task(self._stream_start(gen, q, ready_ev))
-        elif event.button == "primary":
-            logger.warning("⚠️ button_down 忽略: _recording=%s", self._recording)
+            self._drop_pending_audio()
+            self._session_ready = asyncio.Event()
+            asyncio.create_task(self._asr.stop())
+
+        self._session_gen += 1
+        gen = self._session_gen
+        self._clear_final_watchdog()
+        self._recording = True
+        self._stream_finished = False
+        self._rec_start = asyncio.get_event_loop().time()
+        self._session_id = event.session_id
+        self._set_status("录音中…")
+        q = asyncio.Queue()
+        self._audio_queue = q
+        self._session_queue = q
+        ready_ev = asyncio.Event()
+        self._session_ready = ready_ev
+        asyncio.create_task(self._stream_start(gen, q, ready_ev))
 
     async def _stream_start(self, gen: int, q: asyncio.Queue, ready_ev: asyncio.Event):
         """启动 ASR 会话（流式模式下在录音开始时即创建）"""
@@ -220,6 +243,13 @@ class Coordinator:
 
     def _handle_button_up(self, event: StateEvent):
         # button_up = 用户松开按钮，流式录音结束
+        if (event.session_id is not None and self._session_id is not None
+                and event.session_id != self._session_id):
+            logger.warning(
+                "忽略过期 button_up: session_id=%s != 当前 %s",
+                event.session_id, self._session_id,
+            )
+            return
         if self._recording:
             self._recording = False
             logger.debug("收到 button_up，触发流结束")

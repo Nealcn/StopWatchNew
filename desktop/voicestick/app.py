@@ -502,9 +502,10 @@ class VoiceStickApp:
                 if not addr and not self._config.paired_device_ids:
                     return  # 没有可连的设备
                 try:
-                    # 快速直连：设备在广播 / 刚断线时最快恢复；没广播时 2s 就放弃转扫描
+                    # 快速直连：WinRT 下建链 + 服务发现通常要 1.5~3s，超时太短会
+                    # 在链路已建立后误判失败，设备要等监督超时才重新广播。
                     if first_direct and addr:
-                        await self._ble.connect(addr, name, timeout=2.0)
+                        await self._ble.connect(addr, name, timeout=8.0)
                         if self._ble.is_connected:
                             return
                     first_direct = False
@@ -561,7 +562,7 @@ class VoiceStickApp:
             name = self._ble._device_name or self._config.last_connected_name
             try:
                 if addr:
-                    await self._ble.connect(addr, name, timeout=2.0)
+                    await self._ble.connect(addr, name, timeout=8.0)
             except asyncio.CancelledError:
                 raise
             except Exception as e:

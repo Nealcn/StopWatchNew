@@ -141,7 +141,7 @@ public:
     void ClearRecording() {
         if (!active_.load()) return;
         if (state_.load() == State::Idle) {
-            framework::BleVoice::get().sendStateJson("{\"event\":\"cancel_session\"}");
+            SendStateJsonRetry("{\"event\":\"cancel_session\"}", 2);
             return;
         }
         CancelCurrent(true);
@@ -526,7 +526,7 @@ private:
         State s = self->state_.load();
         if (s == State::Asr) {
             ESP_LOGW(TAG, "voice input result timeout (%ums), back to idle", (unsigned)kAsrTimeoutMs);
-            framework::BleVoice::get().sendStateJson("{\"event\":\"cancel_session\"}");
+            self->SendStateJsonRetry("{\"event\":\"cancel_session\"}", 2);
         }
         self->SetState(State::Idle);
     }
@@ -572,7 +572,7 @@ private:
             record_stop_.store(true);
         }
         if (notify_desktop) {
-            framework::BleVoice::get().sendStateJson("{\"event\":\"cancel_session\"}");
+            SendStateJsonRetry("{\"event\":\"cancel_session\"}", 2);
         }
         cancel_armed_.store(false);
         touch_armed_.store(false);
@@ -848,6 +848,20 @@ private:
     }
 
     // ---- 录音 ----
+    // 关键状态事件（button_down/button_up）偶发被 BLE 缓冲拒绝时短重试几次，
+    // 避免桌面端因为收不到松开事件一直卡在录音态。
+    bool SendStateJsonRetry(const std::string& json, int attempts = 3, int delay_ms = 10) {
+        for (int i = 0; i < attempts; ++i) {
+            if (framework::BleVoice::get().sendStateJson(json)) {
+                return true;
+            }
+            if (i + 1 < attempts) {
+                vTaskDelay(pdMS_TO_TICKS(delay_ms));
+            }
+        }
+        return false;
+    }
+
     bool StartRecording() {
         if (state_.load() != State::Idle) return false;
         if (record_task_ != nullptr) {
@@ -876,7 +890,7 @@ private:
         snprintf(json, sizeof(json),
                  "{\"event\":\"button_down\",\"button\":\"primary\",\"session_id\":%lu}",
                  (unsigned long)session_id_);
-        if (!framework::BleVoice::get().sendStateJson(json)) {
+        if (!SendStateJsonRetry(json)) {
             ESP_LOGW(TAG, "send button_down failed");
             return false;
         }
@@ -904,7 +918,7 @@ private:
             // 极端情况：标记取消并回待机，任务自行退出时会释放资源。
             ESP_LOGE(TAG, "record task did not exit in 1s");
             record_cancelled_.store(true);
-            framework::BleVoice::get().sendStateJson("{\"event\":\"cancel_session\"}");
+            SendStateJsonRetry("{\"event\":\"cancel_session\"}");
             SetState(State::Idle);
             return;
         }
@@ -914,7 +928,9 @@ private:
         snprintf(json, sizeof(json),
                  "{\"event\":\"button_up\",\"button\":\"primary\",\"duration_ms\":%lu,\"session_id\":%lu}",
                  (unsigned long)duration_ms, (unsigned long)session_id_);
-        framework::BleVoice::get().sendStateJson(json);
+        if (!SendStateJsonRetry(json)) {
+            ESP_LOGW(TAG, "send button_up failed");
+        }
         // 进入识别等待（桌面端 ui_state ready/error 回来再给最终反馈）
         SetState(State::Asr);
     }
@@ -1052,7 +1068,17 @@ private:
 
         // 结束帧（取消的会话不发结束帧，避免与 cancel_session 竞态触发识别）
         if (seq_ > 0 && !record_cancelled_.load()) {
-            framework::BleVoice::get().sendAudioFrame(nullptr, 0, session_id_, seq_, kFlagEnd);
+            bool end_sent = false;
+            for (int attempt = 0; attempt < 3 && !end_sent; ++attempt) {
+                end_sent = framework::BleVoice::get().sendAudioFrame(
+                    nullptr, 0, session_id_, seq_, kFlagEnd);
+                if (!end_sent && attempt + 1 < 3) {
+                    vTaskDelay(pdMS_TO_TICKS(10));
+                }
+            }
+            if (!end_sent) {
+                ESP_LOGW(TAG, "send end frame failed, session=%u seq=%u", session_id_, seq_);
+            }
             ESP_LOGI(TAG, "recording done, session=%u frames=%u", session_id_, seq_);
         }
 
