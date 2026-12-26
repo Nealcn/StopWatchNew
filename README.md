@@ -36,6 +36,12 @@
 - **按键 2** 清除当前录音
 - 桌面端见 [desktop/voicestick](desktop/voicestick)（多设备切换、点击文字编辑）
 
+> **桌面端与 VoiceCube（yuyin-fixed）共用同一套代码。**
+> 本项目的 `desktop/` 是镜像，唯一主副本在 `D:\yuyin-fixed\desktop\python`。
+> 改动桌面端请在主副本里改，然后用 `python D:\yuyin-fixed\tools\sync_desktop.py` 同步过来；
+> `--check` 只比对差异。两边的固件实现同一套 BLE 协议，因此同一个桌面端客户端
+> 能同时驱动手表和 VoiceCube（AtomS3R）。
+
 ### 表盘
 
 - 4 种表盘样式：经典指针 / 简约 / 大数字 / 数字流
