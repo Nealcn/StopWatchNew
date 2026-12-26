@@ -129,7 +129,7 @@ if "%HIDDEN%"=="0" (
     echo.
     echo     - Tray icon: right-click for Settings / Pair / Quit
     echo     - First run: right-click tray -^> Pair -^> scan and pick VS-XXXX
-    echo     - The watch must be on its "Voice Input" page to advertise BLE
+    echo     - The device must be powered on and advertising BLE
     echo     - Debugging: run run_debug.bat
     echo.
 )
