@@ -379,6 +379,12 @@ class FloatingBallWindow(QWidget):
         self._pos_small()
         self._init_pos()
 
+        # 显示器插拔 / 分辨率变化时重新钳制，避免球留在已移除的屏幕区域
+        app = QApplication.instance()
+        if app is not None:
+            app.screenAdded.connect(self._on_screens_changed)
+            app.screenRemoved.connect(self._on_screens_changed)
+
     # ========== public API (thread-safe) ==========
 
     def set_status(self, s):
@@ -1197,6 +1203,13 @@ class FloatingBallWindow(QWidget):
             self._sync_pos()
             if emit:
                 self.position_changed.emit()
+
+    def _on_screens_changed(self, *args):
+        """显示器插拔 / 分辨率变化：把悬浮球拉回当前屏幕的可见区域"""
+        self._clamp()
+        if self._has_text:
+            self._relayout()
+            self._clamp()
 
     # ========== 弹性 / 磁吸 helpers ==========
 
