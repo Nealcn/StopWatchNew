@@ -79,8 +79,8 @@ class VoiceStickApp:
             translate_cb=self._translate_text,
         )
         self._floatball.set_clear_callback(self._cancel_active_session)
-        # 「成稿」按钮与自动成稿共用同一个开关：关掉 LLM 成稿就一并隐藏按钮
-        self._floatball.set_polish_enabled(self._config.enable_auto_polish)
+        # 「成稿」按钮显隐由独立开关控制（与自动成稿互不影响）
+        self._floatball.set_polish_enabled(self._config.show_polish_button)
         self._floatball.set_translate_enabled(self._config.enable_translation)
 
         # 状态
@@ -325,8 +325,8 @@ class VoiceStickApp:
                 prompt=self._config.auto_polish_prompt,
                 timeout=self._config.auto_polish_timeout,
             )
-            # 按钮显隐：「成稿」与自动成稿共用同一个开关
-            self._floatball.set_polish_enabled(self._config.enable_auto_polish)
+            # 按钮显隐：由独立的「显示成稿按钮」开关控制
+            self._floatball.set_polish_enabled(self._config.show_polish_button)
             self._floatball.set_translate_enabled(self._config.enable_translation)
             # 色系热生效
             self._floatball.set_theme(self._config.floatball_theme)
@@ -502,9 +502,10 @@ class VoiceStickApp:
                 if not addr and not self._config.paired_device_ids:
                     return  # 没有可连的设备
                 try:
-                    # 快速直连：设备在广播 / 刚断线时最快恢复；没广播时 2s 就放弃转扫描
+                    # 快速直连：WinRT 下建链 + 服务发现通常要 1.5~3s，超时太短会
+                    # 在链路已建立后误判失败，设备要等监督超时才重新广播。
                     if first_direct and addr:
-                        await self._ble.connect(addr, name, timeout=2.0)
+                        await self._ble.connect(addr, name, timeout=8.0)
                         if self._ble.is_connected:
                             return
                     first_direct = False
@@ -561,7 +562,7 @@ class VoiceStickApp:
             name = self._ble._device_name or self._config.last_connected_name
             try:
                 if addr:
-                    await self._ble.connect(addr, name, timeout=2.0)
+                    await self._ble.connect(addr, name, timeout=8.0)
             except asyncio.CancelledError:
                 raise
             except Exception as e:

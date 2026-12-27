@@ -296,7 +296,7 @@ class SettingsDialog(QDialog):
         outer.addWidget(llm_box)
 
         # ========== 4. 成稿 ==========
-        # 自动成稿与悬浮球「成稿」按钮共用同一开关和提示词
+        # 自动成稿与悬浮球「成稿」按钮共用一份提示词，但开关相互独立
         auto_box = QGroupBox("成稿")
         auto_layout = QVBoxLayout(auto_box)
         auto_layout.setSpacing(10)
@@ -304,8 +304,13 @@ class SettingsDialog(QDialog):
         self._auto_polish_check = QCheckBox("识别完成后自动成稿（失败时静默用原文）")
         self._auto_polish_check.setChecked(self._config.enable_auto_polish)
         self._auto_polish_check.setToolTip(
-            "关闭后既不自动成稿，也不显示悬浮球的「成稿」按钮")
+            "关闭后识别完成不再自动整理，仅使用原始识别文字；不影响下方成稿按钮显隐")
         auto_layout.addLayout(self._row_check(self._auto_polish_check))
+        self._polish_button_check = QCheckBox("显示悬浮球「成稿」按钮")
+        self._polish_button_check.setChecked(self._config.show_polish_button)
+        self._polish_button_check.setToolTip(
+            "独立控制悬浮球是否显示「成稿」按钮，用于手动整理/重新整理当前文字")
+        auto_layout.addLayout(self._row_check(self._polish_button_check))
         self._auto_polish_prompt = QTextEdit()
         self._auto_polish_prompt.setPlainText(self._config.auto_polish_prompt)
         self._auto_polish_prompt.setPlaceholderText("你是语音转写的成稿助手...")
@@ -389,6 +394,7 @@ class SettingsDialog(QDialog):
         self._config.llm_api_key = self._llm_key.text().strip()
         self._config.llm_model = self._llm_model.text().strip()
         self._config.enable_auto_polish = self._auto_polish_check.isChecked()
+        self._config.show_polish_button = self._polish_button_check.isChecked()
         self._config.auto_polish_prompt = self._auto_polish_prompt.toPlainText().strip()
         try:
             timeout = float(self._auto_polish_timeout.text().strip())

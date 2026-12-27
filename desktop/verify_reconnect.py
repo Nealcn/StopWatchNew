@@ -33,6 +33,8 @@ sys.modules["bleak.exc"].BleakError = Exception
 
 from voicestick import app as app_mod  # noqa: E402
 from voicestick.app import VoiceStickApp  # noqa: E402
+from voicestick.coordinator import Coordinator  # noqa: E402
+from voicestick.protocol import StateEvent  # noqa: E402
 from voicestick import ble as ble_mod  # noqa: E402
 from voicestick.ble import BleClient  # noqa: E402
 from voicestick.protocol import (  # noqa: E402
@@ -172,8 +174,8 @@ def case_auto_reconnect_survives_scan_error():
           f"connected={ble.is_connected} scans={ble.scan_calls}")
     check("第一次扫描异常后进入下一轮并成功匹配配对设备",
           ble.scan_calls == 2, f"scan_calls={ble.scan_calls}")
-    check("直连快速路径 2s 超时，扫描到后 8s 超时完成连接",
-          ble.connect_calls == [("AA:BB:CC:DD:EE:FF", 2.0), ("11:22:33:44:55:66", 8.0)],
+    check("直连超时 8s，扫描到后 8s 超时完成连接",
+          ble.connect_calls == [("AA:BB:CC:DD:EE:FF", 8.0), ("11:22:33:44:55:66", 8.0)],
           f"connect_calls={ble.connect_calls}")
 
 
@@ -203,7 +205,7 @@ class FakeBleEventDriven:
 
 
 def case_event_driven_reconnect_fast():
-    print("\n[用例] 事件驱动扫描：直连 2s 超时 → scan_until 发现即连并复用 device")
+    print("\n[用例] 事件驱动扫描：直连 8s 超时 → scan_until 发现即连并复用 device")
     ble = FakeBleEventDriven()
     app = make_app(ble, paired=["1234"],
                    last_addr="AA:BB:CC:DD:EE:FF", last_name="VS-1234")
@@ -212,8 +214,8 @@ def case_event_driven_reconnect_fast():
     check("auto_reconnect 使用 scan_until 并连上",
           ble.is_connected and ble.scan_until_calls == 1,
           f"connected={ble.is_connected} scan_until={ble.scan_until_calls}")
-    check("直连快速路径 2s 超时，扫描回调复用 BLEDevice 连接",
-          ble.connect_calls == [("AA:BB:CC:DD:EE:FF", 2.0, None),
+    check("直连超时 8s，扫描回调复用 BLEDevice 连接",
+          ble.connect_calls == [("AA:BB:CC:DD:EE:FF", 8.0, None),
                                 ("11:22:33:44:55:66", 8.0, ble.device_obj)],
           f"connect_calls={ble.connect_calls}")
     check("设备 ID 解析兼容 VS-XXXX 新命名",
@@ -336,24 +338,32 @@ class _FakeService:
 class _FakeBleakClient:
     instances = []
     complete_services = True
+    connect_gate = None
+    notify_gate = None
 
     def __init__(self, address, disconnected_callback=None):
         self.address = address
         self._cb = disconnected_callback
         self.is_connected = False
+        self.disconnected = False
         self.notified = []
         self.services = [_FakeService(self.complete_services)]
         _FakeBleakClient.instances.append(self)
 
     async def connect(self, timeout=15.0):
+        if _FakeBleakClient.connect_gate is not None:
+            await _FakeBleakClient.connect_gate.wait()
         self.is_connected = True
 
     async def disconnect(self):
         self.is_connected = False
+        self.disconnected = True
         if self._cb:
             self._cb(self)
 
     async def start_notify(self, uuid, cb):
+        if _FakeBleakClient.notify_gate is not None:
+            await _FakeBleakClient.notify_gate.wait()
         self.notified.append(uuid)
 
 
@@ -423,6 +433,147 @@ def case_ble_stale_disconnect_callback():
         _FakeBleakClient.complete_services = True
 
 
+def case_ble_cancel_cleans_partial_connection():
+    print("\n[用例] 连接/订阅阶段被取消时不留下僵尸连接")
+    orig = ble_mod.BleakClient
+    ble_mod.BleakClient = _FakeBleakClient
+    _FakeBleakClient.instances = []
+    _FakeBleakClient.complete_services = True
+    try:
+        async def scenario():
+            # 1) 建链等待中被取消：清理引用、释放锁并重新抛出取消
+            _FakeBleakClient.connect_gate = asyncio.Event()
+            _FakeBleakClient.notify_gate = None
+            ble = BleClient()
+            events = []
+            ble.on_connected = lambda n: events.append(("conn", n))
+            ble.on_disconnected = lambda: events.append(("disc", None))
+            task = asyncio.create_task(ble.connect("AA:BB:CC:DD:EE:FF", "VS-1234", timeout=8.0))
+            await asyncio.sleep(0.02)
+            check("建链中的 client 已挂到实例上", ble._client is not None and not task.done())
+            task.cancel()
+            cancelled = False
+            try:
+                await task
+            except asyncio.CancelledError:
+                cancelled = True
+            check("建链阶段取消会向上抛出 CancelledError", cancelled)
+            check("建链阶段取消后引用与锁已清理、不触发连接事件",
+                  ble._client is None and not ble._connect_lock.locked() and events == [],
+                  f"client={ble._client} locked={ble._connect_lock.locked()} events={events}")
+
+            # 2) 订阅通知阶段被取消：必须断开底层 client，不能留下 is_connected=True 的僵尸
+            _FakeBleakClient.connect_gate = None
+            _FakeBleakClient.notify_gate = asyncio.Event()
+            task2 = asyncio.create_task(ble.connect("AA:BB:CC:DD:EE:FF", "VS-1234", timeout=8.0))
+            await asyncio.sleep(0.03)
+            c = _FakeBleakClient.instances[-1]
+            check("进入订阅阶段时底层 client 已连接",
+                  c.is_connected and ble._client is c and not task2.done())
+            task2.cancel()
+            cancelled2 = False
+            try:
+                await task2
+            except asyncio.CancelledError:
+                cancelled2 = True
+            check("订阅阶段取消会向上抛出 CancelledError", cancelled2)
+            check("订阅阶段取消后底层连接已断开、引用清空且不触发事件",
+                  c.disconnected and not c.is_connected and ble._client is None
+                  and not ble._connect_lock.locked() and events == [],
+                  f"disc={c.disconnected} conn={c.is_connected} client={ble._client} events={events}")
+
+            # 3) 取消后可以正常重新连接
+            _FakeBleakClient.notify_gate = None
+            await ble.connect("AA:BB:CC:DD:EE:FF", "VS-1234", timeout=8.0)
+            check("取消清理后可重新建立连接",
+                  ble.is_connected and len(events) == 1 and events[0][0] == "conn",
+                  f"connected={ble.is_connected} events={events}")
+            await ble.disconnect()
+
+        asyncio.run(scenario())
+    finally:
+        ble_mod.BleakClient = orig
+        _FakeBleakClient.complete_services = True
+        _FakeBleakClient.connect_gate = None
+        _FakeBleakClient.notify_gate = None
+
+
+class _StubAsrForSession:
+    def __init__(self):
+        self.on_partial = None
+        self.on_final = None
+        self.on_segment = None
+        self.on_error = None
+        self.started = 0
+        self.stops = 0
+
+    async def start_session(self):
+        self.started += 1
+        return True
+
+    async def send_audio(self, data, is_last=False):
+        pass
+
+    async def stop_session(self):
+        pass
+
+    async def stop(self):
+        self.stops += 1
+
+
+class _StubBleForSession:
+    def __init__(self):
+        self.device_name = "VS-TEST"
+        self.is_connected = True
+
+    async def send_ui_state(self, state: str, text: str = ""):
+        pass
+
+    async def send_control(self, data: bytes):
+        pass
+
+
+def case_coordinator_new_session_recovers_stale_recording():
+    print("\n[用例] 丢失 button_up 后下一轮新 session_id 能恢复桌面端状态")
+    async def scenario():
+        asr = _StubAsrForSession()
+        coord = Coordinator(_StubBleForSession(), asr)
+        statuses = []
+        coord.on_status = statuses.append
+
+        coord._handle_button_down(StateEvent(event="button_down", button="primary", session_id=77))
+        await asyncio.sleep(0.02)
+        check("首轮 button_down 进入录音态",
+              coord._recording and coord._session_id == 77 and asr.started == 1)
+
+        gen = coord._session_gen
+        coord._handle_button_down(StateEvent(event="button_down", button="primary", session_id=77))
+        check("同一 session_id 的重复 button_down 仍被忽略",
+              coord._session_gen == gen and coord._session_id == 77)
+
+        # 模拟上一轮 button_up/结束帧丢失，桌面仍 _recording=True，此时设备开始新会话 78
+        coord._handle_button_down(StateEvent(event="button_down", button="primary", session_id=78))
+        await asyncio.sleep(0.02)
+        check("新 session_id 强制结束旧会话并开始新录音",
+              coord._recording and coord._session_id == 78
+              and coord._session_gen > gen and asr.stops >= 1,
+              f"recording={coord._recording} sid={coord._session_id} gen={coord._session_gen} stops={asr.stops}")
+
+        # 迟到的旧会话 button_up 不应结束新会话
+        coord._handle_button_up(StateEvent(event="button_up", button="primary",
+                                           duration_ms=1000, session_id=77))
+        check("旧 session_id 的 button_up 被忽略，新会话仍处于录音态",
+              coord._recording and coord._session_id == 78)
+
+        coord._handle_button_up(StateEvent(event="button_up", button="primary",
+                                           duration_ms=1000, session_id=78))
+        check("当前 session_id 的 button_up 正常结束录音", not coord._recording)
+        coord._handle_cancel_session()
+        await asyncio.sleep(0.02)
+
+    asyncio.run(scenario())
+
+
 def main():
     case_auto_reconnect_survives_scan_error()
     case_event_driven_reconnect_fast()
@@ -431,6 +582,8 @@ def main():
     case_force_reconnect_reschedules()
     case_schedule_reconnect_gating()
     case_ble_stale_disconnect_callback()
+    case_ble_cancel_cleans_partial_connection()
+    case_coordinator_new_session_recovers_stale_recording()
 
     print(f"\n{'=' * 46}")
     print(f"通过 {len(PASSED)} 项，失败 {len(FAILED)} 项")
